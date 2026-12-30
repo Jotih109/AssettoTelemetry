@@ -56,7 +56,7 @@ Os quatro também abrem com dois cliques. Sem console à vista, o que eles têm 
 | [Fim de semana](#-fim-de-semana-de-corrida-múltiplas-sessões) | T1, T2, T3, classificação e corrida |
 | [Engenheiro de pista](#-engenheiro-de-pista-análise-por-regras--voz) | o balanço da volta, com voz |
 | [Análise curva a curva](#-análise-curva-a-curva-turn-by-turn) | ponto de freada, $V_{min}$, retomada |
-| [**Overlay sobre o jogo**](#-overlay-sobre-o-jogo) | delta e pedais da referência por cima do jogo |
+| [**Overlay sobre o jogo**](#-overlay-sobre-o-jogo) | delta e pedais da referência num app dentro do jogo |
 | [Biblioteca de voltas](#-biblioteca-de-voltas-histórico-e-exportação) | como as voltas são guardadas |
 | [**Pasta compartilhada**](#-pasta-compartilhada-com-os-amigos) | as voltas dos seus amigos chegam sozinhas |
 | [**Estação MoTeC (`ApexView_POS.pyw`)**](#-estação-de-telemetria-ponto-a-ponto-apexview_pospyw) | **telemetria forense, dual overlay, delta contínuo, GG scatter e catálogo hierárquico** |
@@ -327,16 +327,30 @@ No catálogo, cada sessão fica **agrupada e identificável**: a tela de anális
 ---
 
 ### 🪟 Overlay sobre o jogo
-Uma janelinha sem moldura por cima do Assetto Corsa ([ui/overlay.py](ui/overlay.py)), com o que se consegue ler guiando:
+O que se consegue ler guiando, em dois formatos: um **app de dentro do Assetto Corsa**, instalado pelo Content Manager, ou uma janela do Windows por cima do jogo. Os dois mostram:
 
 - **Delta** em número grande e em barra: verde para a direita quando você ganha, vermelho para a esquerda quando perde. A barra enche com 1 segundo.
-- **Pedais contra a referência:** linha cheia é você, tracejada é a referência, e a linha branca é onde o carro está. À direita dela aparece o que a referência **vai fazer nos próximos 4 segundos** — a freada vem preenchida em vermelho, e dá para vê-la chegando. As voltas são casadas por distância, não pelo relógio, e na reta dos boxes a freada da curva 1 já aparece.
+- **Pedais contra a referência:** linha cheia é você, a mais fraca (tracejada, na janela) é a referência, e a linha branca é onde o carro está. À direita dela aparece o que a referência **vai fazer nos próximos 4 segundos** — a freada vem preenchida em vermelho, e dá para vê-la chegando. As voltas são casadas por distância, não pelo relógio, e na reta dos boxes a freada da curva 1 já aparece.
 
+#### O app de dentro do jogo (recomendado)
+Quem desenha é o próprio jogo, então ele aparece em **tela cheia e em VR**, e se abre, arrasta e fecha como qualquer outro app do AC.
+
+1. No dashboard, botão direito em **OVERLAY → Instalar dentro do jogo (Content Manager)…**. Ele gera `exportacoes/ApexView_app_do_jogo.zip` e abre a pasta.
+2. Arraste o zip para a janela do Content Manager e clique em instalar.
+3. No Content Manager, em **Settings → Assetto Corsa → Python Apps**, deixe ligado *Enable Python apps* e marque **ApexView**.
+4. Na pista, leve o mouse à borda direita da tela e clique no ícone do ApexView.
+
+- **O dashboard precisa estar aberto no mesmo PC:** é ele que faz a conta. Fechado, o app mostra "esperando o ApexView no PC".
+- **Tamanho:** botões **−** e **+** no canto do app, que só aparecem com o carro parado. Tamanho e transparência do fundo também estão nas configurações do app no Content Manager.
+- **No box, na pausa e no replay** as linhas ficam apagadas.
+- **Atualizou o ApexView?** Gere o zip de novo e instale por cima; o tamanho escolhido fica.
+
+Por dentro: o app ([ingame/](ingame/)) só desenha. O dashboard entrega cada quadro pronto pela memória compartilhada ([core/apexview_link.py](core/apexview_link.py), que vai junto no zip), e só faz a conta enquanto o app está aberto na tela. O Python do jogo é o 3.3: nada de f-string nem de pacote de fora ali dentro.
+
+#### A janela por cima do jogo
 **Como usar:** o botão **OVERLAY** do dashboard liga e desliga. Ele abre destravado (moldura laranja): arraste, puxe o canto para redimensionar e dê **duplo clique para travar**. Travado, o clique passa direto para o jogo e a janela some sozinha no box, na pausa, no replay e com o jogo fechado. Para destravar, botão direito no **OVERLAY**. Posição, tamanho e trava ficam no `config.json`.
 
-**Limites:** o jogo precisa estar em **janela ou janela sem borda** — em tela cheia exclusiva nada aparece por cima dele — e o overlay não aparece dentro do visor de VR. Nada é instalado no jogo.
-
-> É uma primeira versão, feita para ser trocada: a conta (`PedalTrace`), os dados do quadro (`OverlayFrame`) e o desenho (`OverlayWindow.paint`) não dependem um do outro.
+**Limites:** o jogo precisa estar em **janela ou janela sem borda** — em tela cheia exclusiva nada aparece por cima dele — e a janela não aparece dentro do visor de VR. Nada é instalado no jogo.
 
 ---
 
@@ -673,10 +687,10 @@ O arquivo nasce sozinho com os padrões, na raiz do app. Dá para editar à mão
 | `shared_laps_dir` | `""` | Pasta compartilhada de onde vêm as voltas dos amigos. Vazia = desligada. |
 | `driver_name` | `""` | Seu nome nas voltas `.apex` que você exporta ou publica. Vazio = sem nome, e sem publicar. |
 | `shared_publish_best` | `false` | Publica o seu recorde na pasta compartilhada quando ele cai. |
-| `overlay_enabled` | `false` | Overlay sobre o jogo ligado. |
-| `overlay_locked` | `false` | Overlay travado: o clique passa para o jogo e ele some fora da pista. |
-| `overlay_geometry` | `[]` | `[x, y, largura, altura]` do overlay. Vazio = posição original. |
-| `overlay_ahead_s` | `4.0` | Quantos segundos da referência o overlay mostra à frente do carro. |
+| `overlay_enabled` | `false` | Janela do overlay ligada. O app de dentro do jogo não depende desta chave. |
+| `overlay_locked` | `false` | Janela travada: o clique passa para o jogo e ela some fora da pista. |
+| `overlay_geometry` | `[]` | `[x, y, largura, altura]` da janela. Vazio = posição original. |
+| `overlay_ahead_s` | `4.0` | Quantos segundos da referência mostrar à frente do carro, na janela e no app do jogo. |
 | `mock_mode` | `false` | Liga o simulador interno. `--mock` e `APEXVIEW_MOCK` ganham desta chave. |
 | `graph_redraw_every_n_frames` | `5` | A engine emite a 60 Hz; as curvas são redesenhadas 1 a cada N quadros (5 ≈ 12 fps de gráfico). Suba se a interface engasgar. |
 | `retention.enabled` | `true` | `false` desliga a limpeza automática: nada é apagado, nunca. |
@@ -715,9 +729,14 @@ AssettoCorsa-Telemetry/
 │   ├── session_manager.py  # Gerenciamento de voltas, setores, ghosts e consumo
 │   ├── lap_library.py      # Catálogo de voltas: índice leve, compressão, retenção
 │   ├── shared_laps.py      # Pasta compartilhada: importar e publicar voltas .apex
+│   ├── game_app.py         # App de dentro do jogo: entrega os quadros e gera o zip
+│   ├── apexview_link.py    # A conversa com ele (roda também no Python 3.3 do jogo)
 │   ├── config.py           # Preferências do usuário (config.json)
 │   ├── logging_setup.py    # Log em arquivo e rede de segurança dos quatro apps
 │   └── paths.py            # Resolução de diretórios (script e .exe)
+├── ingame/                 # O app do Assetto Corsa, na árvore de pastas do jogo
+│   ├── apps/python/ApexView/          # ApexView.py, ficha e configurações
+│   └── content/gui/icons/             # Ícones da barra de apps
 ├── providers/
 │   ├── base.py             # Classe abstrata de provider
 │   ├── assettocorsa.py     # Provider oficial AC1 via memória compartilhada (ctypes)
@@ -727,7 +746,7 @@ AssettoCorsa-Telemetry/
 │   ├── main_window.py      # Janela principal (pilha de gráficos, métricas e histórico)
 │   ├── telemetry_studio.py # Estúdio ponto a ponto (ApexView_POS.pyw)
 │   ├── lap_report_dialog.py # Janela do relatório de desempenho
-│   ├── overlay.py          # Mini-overlay sobre o jogo: delta e pedais da referência
+│   ├── overlay.py          # Overlay: a conta dos pedais e a janela sobre o jogo
 │   ├── shared_laps.py      # Pasta compartilhada na tela: sincronização e diálogo
 │   ├── sidebar_panel.py    # Coluna lateral esquerda (marcha, pedais, mapa, pneus)
 │   └── components.py       # Widgets modulares (Cards, CustomPlot, AssistLED, etc.)
@@ -735,6 +754,7 @@ AssettoCorsa-Telemetry/
 │   ├── weekend_sim.py                 # Gerador de telemetria sintética (piloto e pista)
 │   ├── mock_game.py                   # Injeta telemetria na memória compartilhada do
 │   │                                  #   Windows, para exercitar o provider REAL
+│   ├── fake_ac.py                     # O módulo `ac` do jogo, de mentira
 │   ├── test_voice.pyw                 # Bancada de voz: ouvir cada aviso sem ir à pista
 │   ├── test_race_weekend.py           # * Fim de semana inteiro: T1, T2, T3, Q e corrida
 │   ├── test_advanced_features.py      # Pacote .apex, trail braking, ideal teórica e stint
@@ -746,6 +766,7 @@ AssettoCorsa-Telemetry/
 │   ├── test_corner_bests.py           # Aprendizado do coach entre sessões
 │   ├── test_driving_analysis.py       # Medidas de pilotagem
 │   ├── test_engine_rate.py            # Ritmo de 60 Hz e encerramento da engine
+│   ├── test_game_app.py               # App do jogo: o zip, o Python 3.3 e o desenho
 │   ├── test_lap_library.py            # Catálogo: índice, compressão, retenção
 │   ├── test_lap_organization.py       # Árvore de voltas (dia, pista, carro, sessão)
 │   ├── test_lap_report.py             # Testes do motor de diagnóstico causal e relatórios
@@ -842,7 +863,7 @@ roadmap no fim deste arquivo.
 | **AO VIVO / ANÁLISE** | Indica e alterna entre acompanhar o carro e congelar para analisar. |
 | **Barra de posição** (rodapé) | Arrastando, vira um scrubber: percorre a volta exibida com o cursor sincronizado nos quatro gráficos e no mapa. |
 | **CURVAS** | Sombreia os limites de cada curva nos gráficos, numerados no de velocidade. |
-| **OVERLAY** | Liga e desliga a janelinha sobre o jogo. Botão direito: travar, destravar e voltar à posição original. |
+| **OVERLAY** | Liga e desliga a janelinha sobre o jogo. Botão direito: gerar o app para instalar dentro do jogo; travar, destravar e voltar à posição original. |
 | **EXPORTAR PNG** (ou **PNG**, em janela estreita) | Salva a tela de análise em `exportacoes/`. O próprio botão diz se salvou, e a dica dele mostra onde. |
 | **TELEMETRIA (PÓS)** (ou **PÓS**) | Abre a estação ponto a ponto com as voltas já gravadas. |
 | **Divisórias dos gráficos** | Arraste para dar mais altura a um deles; a proporção se mantém ao redimensionar a janela. |
@@ -922,6 +943,7 @@ python tests/test_engine_rate.py
 python tests/test_config.py
 python tests/test_logging_setup.py        # log em arquivo e crash guard
 python tests/test_overlay.py              # overlay sobre o jogo, e números monoespaçados
+python tests/test_game_app.py             # app de dentro do jogo
 python tests/test_shared_laps.py          # pasta compartilhada e volta importada
 python tests/test_ajustar_voz.py
 python tests/test_voice_mix.py
@@ -967,7 +989,10 @@ O piloto sintético é parametrizável ([tests/weekend_sim.py](tests/weekend_sim
 | **As curvas estão numeradas errado** | O mapa automático não conhece os nomes. Renomeie `track_maps/<pista>.auto.json` para `<pista>.json`, edite os limites e nomes (veja [track_maps/README.md](track_maps/README.md)) — o manual sempre vence. |
 | **O coach não fala nada** | Ele precisa: modo **Ao vivo** no painel, um mapa de curvas, e ter medido a curva o bastante para opinar (2 voltas sem histórico, 1 com). E ele cala de propósito no box, em replay, com o jogo pausado e entre a freada e a saída da curva. |
 | **O coach comenta a volta errada** | Volta de box e volta com corte de pista são ignoradas de propósito. Se ele estiver falando de uma curva que não existe mais, apague `corner_bests.json` — provavelmente o mapa mudou. |
-| **O overlay não aparece sobre o jogo** | O jogo está em tela cheia exclusiva: ponha em janela ou janela sem borda. Travado, ele só aparece com o carro na pista (botão direito no **OVERLAY** para destravar). |
+| **O overlay não aparece sobre o jogo** | A janela não aparece em tela cheia exclusiva: use o [app de dentro do jogo](#-overlay-sobre-o-jogo), ou ponha o jogo em janela sem borda. Travada, ela só aparece com o carro na pista (botão direito no **OVERLAY** para destravar). |
+| **O app ApexView não está na barra do jogo** | No Content Manager, *Settings → Assetto Corsa → Python Apps*: ligue *Enable Python apps* e marque ApexView. Mudou isso com o jogo aberto? Saia da pista e entre de novo. |
+| **O app do jogo diz "esperando o ApexView no PC"** | O dashboard está fechado, ou o jogo roda como administrador e ele não: abra os dois do mesmo jeito. |
+| **O app do jogo sumiu ou parou** | O erro fica em `Documentos/Assetto Corsa/logs/py_log.txt`, na linha que começa com `ApexView`. |
 | **As voltas dos amigos não chegam** | A pasta está mesmo sincronizada neste computador? O dashboard só olha com o carro fora da pista. Volta que você já apagou não volta. |
 | **A interface engasga** | Suba `graph_redraw_every_n_frames` no `config.json` (5 → 10 dá ~6 fps de gráfico, e os números continuam a 60 Hz). |
 | **Uma volta boa desapareceu** | A retenção guarda as 30 mais rápidas e as 200 mais recentes. Para blindar uma volta, fixe com o alfinete (📌) na tela de análise pós-sessão, ou ponha `"retention": {"enabled": false}` no `config.json`. |
@@ -996,7 +1021,8 @@ O piloto sintético é parametrizável ([tests/weekend_sim.py](tests/weekend_sim
 
 **No overlay:**
 
-- [ ] **A versão definitiva do overlay** — a de hoje mostra delta e pedais. Falta decidir o que mais vale a pena ver guiando.
+- [x] ~~**Um app de dentro do jogo, instalado pelo Content Manager.**~~ — feito ([ingame/](ingame/), [core/game_app.py](core/game_app.py)).
+- [ ] **Mais coisas no overlay** — hoje ele mostra delta e pedais. Falta decidir o que mais vale a pena ver guiando.
 
 **No coach — as ideias que ficaram na mesa:**
 

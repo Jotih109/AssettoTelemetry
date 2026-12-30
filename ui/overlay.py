@@ -6,17 +6,17 @@ Uma janelinha sem moldura, por cima do jogo, com o que se consegue ler guiando:
 o delta e os pedais contra a referência, incluindo o que ela VAI fazer nos
 próximos segundos — a freada aparece antes de você chegar nela.
 
-Primeira versão, feita para ser trocada. Por isso está em três pedaços que não
-dependem um do outro:
+Em três pedaços que não dependem um do outro:
 
 * `PedalTrace` — a conta: recorta a referência e a volta atual em torno do
-  carro. Não sabe nada de tela.
+  carro. Não sabe nada de tela, e serve também ao app de dentro do jogo.
 * `OverlayFrame` — o que o dashboard entrega a cada atualização.
 * `OverlayWindow` — a janela (posição, trava, transparência) e o desenho, que
   está inteiro em `paint`. Um overlay diferente é outro `paint`.
 
 Limites: o jogo precisa estar em janela ou janela sem borda (em tela cheia
-exclusiva nada aparece por cima dele) e não aparece dentro do visor de VR.
+exclusiva nada aparece por cima dele) e não aparece dentro do visor de VR. Quem
+não tem esses limites é o app instalado no próprio jogo (`core/game_app.py`).
 """
 
 from __future__ import annotations
@@ -129,9 +129,11 @@ class PedalTrace:
         pieces = []
         for shift in (-lap, 0.0, lap):
             x = times + shift - here
-            lo = int(np.searchsorted(x, -BEHIND_S))
+            # Um ponto antes da borda: começando depois dela, a ponta esquerda
+            # da linha tremeria de um quadro para o outro
+            lo = max(0, int(np.searchsorted(x, -BEHIND_S)) - 1)
             hi = int(np.searchsorted(x, ahead_s, side="right"))
-            if hi > lo:
+            if hi > lo and x[-1] > -BEHIND_S:
                 part = slice(lo - lo % pair, hi + pair, self._step)
                 pieces.append((x[part], part))
         if pieces:

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Mini-overlay sobre o jogo (`ui/overlay.py`) e a ligação dele com o dashboard.
+Mini-overlay sobre o jogo (`ui/overlay.py`) e a ligação dele com o dashboard —
+e a do app de dentro do jogo, que recebe os mesmos quadros (`test_game_app.py`).
 
 Não dá para provar aqui que ele aparece por cima do Assetto Corsa. O que se
 prova é a conta (a freada da referência aparece no lugar certo, inclusive na
@@ -23,6 +24,7 @@ from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QLabel
 
 import core.config as config
+from core import apexview_link as link
 from core import corner_analysis as ca
 from core import lap_library, session_manager
 from core.engine import TelemetryEngine
@@ -81,6 +83,15 @@ class TestPedalTrace(unittest.TestCase):
         ref = volta(freada=(5900.0, 5990.0))
         _, theirs = PedalTrace().window(ref, ate(ref, 30), 30.0, 4.0)
         self.assertLess(comeco_da_freada(theirs), 0.0)
+
+    def test_a_linha_da_referencia_cobre_a_janela_inteira(self):
+        ref, traco = volta(), PedalTrace()
+        for d in np.linspace(0.0, COMPRIMENTO, 700):
+            x = traco.window(ref, {}, d, 4.0)[1]["gas"][0]
+            self.assertLessEqual(x[0], -BEHIND_S, d)
+            # À direita, na emenda das voltas, pode faltar um ponto (2 pixels)
+            self.assertGreaterEqual(x[-1], 4.0 - 0.06, d)
+            self.assertTrue((np.diff(x) >= 0).all(), d)
 
     def test_sem_referencia_mostra_so_a_minha(self):
         tel = volta()
@@ -197,7 +208,9 @@ class TestNoDashboard(unittest.TestCase):
         cls.pasta = staticmethod(pasta)
         cls.patches = [mock.patch.object(config, "get_base_dir", lambda: cls.dir),
                        mock.patch.object(config, "_shared", None),
-                       mock.patch.object(mw, "AUTO_EXPORT_ON_BEST_LAP", False)]
+                       mock.patch.object(mw, "AUTO_EXPORT_ON_BEST_LAP", False),
+                       # O nome de verdade falaria com um jogo aberto agora
+                       mock.patch.object(link, "BLOCK_NAME", f"ApexViewTeste.o{os.getpid()}")]
         cls.patches += [mock.patch.object(m, "get_app_dir", pasta)
                         for m in (session_manager, lap_library, mw, ca)]
         for p in cls.patches:
@@ -299,6 +312,59 @@ class TestNoDashboard(unittest.TestCase):
             self.quadros(4)
         self.assertEqual([c.args[2].lap_time_str for c in fila.call_args_list], ["1:36.000"])
 
+    def test_6_app_do_jogo_recebe_os_quadros(self):
+        w = self.win
+        w.btn_overlay.setChecked(False)
+        self.quadros()
+        jogo = link.Reader()
+        self.addCleanup(jogo.close)
+        with mock.patch.object(w._overlay_trace, "window") as conta:
+            self.quadros(4)
+        conta.assert_not_called()       # ninguém olhando, nada a calcular
+        self.assertIsNone(jogo.read())
+
+        ghost = {"metadata": {"lap_time_str": "1:40.000", "driver": "Ana",
+                              "sector_times_ms": [0, 0, 0]}, "telemetry": volta()}
+        with mock.patch.object(w, "reference_ghost", return_value=ghost):
+            jogo.beat()
+            self.quadros(1)
+            f = jogo.read()
+            self.assertEqual((f.reference, f.on_track), ("Ana 1:40.000", True))
+            self.assertIsNotNone(f.delta)
+            self.assertEqual(f.lines["ref_gas"][:2], (-BEHIND_S, 1.0))
+            self.quadros(1, in_pit=True)
+            self.assertFalse(jogo.read().on_track)
+        with mock.patch.object(w, "reference_ghost", return_value={}):
+            self.quadros(1)
+        f = jogo.read()
+        self.assertEqual((f.delta, f.reference), (None, "sem referência"))
+        self.quadros(1, is_connected=False)
+        self.assertIsNone(jogo.read())
+
+    def test_7_gera_o_app_pelo_menu(self):
+        w = self.win
+        with mock.patch.object(mw, "QMenu") as menu, \
+                mock.patch.object(w, "build_game_app") as gerar:
+            escolhas = {}
+            menu.return_value.addAction.side_effect = \
+                lambda texto: escolhas.setdefault(texto, mock.Mock())
+            menu.return_value.exec_.side_effect = \
+                lambda *_: next(a for t, a in escolhas.items() if "Content Manager" in t)
+            w._on_overlay_menu(QPoint(0, 0))
+        gerar.assert_called_once_with()
+
+        with mock.patch.object(mw.os, "startfile") as abrir, \
+                mock.patch.object(mw, "QMessageBox") as caixa:
+            w.build_game_app()
+            pasta = abrir.call_args.args[0]
+            self.assertEqual(os.listdir(pasta), ["ApexView_app_do_jogo.zip"])
+            self.assertTrue(os.path.realpath(pasta).startswith(os.path.realpath(self.dir)))
+            caixa.information.assert_called_once()
+            with mock.patch.object(mw, "build_package", side_effect=PermissionError("em uso")):
+                w.build_game_app()
+            self.assertIn("em uso", caixa.warning.call_args.args[2])
+            self.assertEqual(abrir.call_count, 1)
+
     def test_9_fecha_com_o_dashboard(self):
         w = self.win
         w.btn_overlay.setChecked(True)
@@ -306,6 +372,7 @@ class TestNoDashboard(unittest.TestCase):
         self.assertTrue(w.overlay.isVisible())
         w.close()
         self.assertFalse(w.overlay.isVisible())
+        self.assertIsNone(w.game_app._link)
 
 
 class TestFontes(unittest.TestCase):

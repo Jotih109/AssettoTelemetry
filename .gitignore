@@ -13,7 +13,6 @@ build/
 
 # Dados gerados pelo app (ghosts, voltas salvas e exportações)
 telemetry_data/
-exportacoes/
 # Preferências do usuário (referência padrão, voz, retenção): são de cada
 # instalação, não do projeto. O app recria o arquivo com os padrões.
 config.json

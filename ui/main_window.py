@@ -5,7 +5,7 @@ import traceback
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QSizePolicy, QSplitter, QSlider, QScrollArea,
-    QTabWidget, QMenu,
+    QTabWidget, QMenu, QMessageBox,
 )
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont, QColor
@@ -34,7 +34,8 @@ from core.voice import (
 from core.logging_setup import log_hint
 from core.paths import get_app_dir
 from core.config import get_config
-from ui.overlay import OverlayFrame, OverlayWindow, PedalTrace
+from core.game_app import GameApp, build_package
+from ui.overlay import BEHIND_S, OverlayFrame, OverlayWindow, PedalTrace
 from ui.shared_laps import SharedLapsSync, describe
 
 #: Severidade do recado -> prioridade na fila de voz. Crítico fura a fila e
@@ -113,8 +114,9 @@ class DashboardMainWindow(QMainWindow):
         self._was_connected = False
         self._studio_win = None
 
-        # --- Overlay sobre o jogo (criado só quando ligado) ---
-        self.overlay = None
+        # --- Overlay: o app de dentro do jogo e a janela por cima dele ---
+        self.game_app = GameApp()
+        self.overlay = None              # a janela, criada só quando ligada
         self._overlay_trace = PedalTrace()
         self._overlay_odd_frame = False
 
@@ -335,7 +337,9 @@ class DashboardMainWindow(QMainWindow):
         self.btn_overlay.setCheckable(True)
         self.btn_overlay.setToolTip(
             "Delta e pedais por cima do jogo (jogo em janela ou sem borda).\n"
-            "Clique: liga e desliga. Botão direito: travar, destravar e posição.")
+            "Clique: liga e desliga.\n"
+            "Botão direito: o app para instalar DENTRO do jogo (funciona em tela\n"
+            "cheia e em VR), e travar, destravar e posição desta janela.")
         self.btn_overlay.setStyleSheet(self.btn_corners.styleSheet())
         self.btn_overlay.toggled.connect(self.on_overlay_toggled)
         self.btn_overlay.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -1622,6 +1626,8 @@ class DashboardMainWindow(QMainWindow):
 
     def _on_overlay_menu(self, pos):
         menu = QMenu(self)
+        act_game = menu.addAction("Instalar dentro do jogo (Content Manager)…")
+        menu.addSeparator()
         travado = bool(self.config.get("overlay_locked"))
         act_lock = menu.addAction(
             "Destravar para mover e redimensionar" if travado
@@ -1633,34 +1639,65 @@ class DashboardMainWindow(QMainWindow):
             self.set_overlay_locked(not travado)
         elif action == act_reset:
             self.overlay.reset_position()
+        elif action == act_game:
+            self.build_game_app()
+
+    def build_game_app(self):
+        """Gera o zip do app do jogo e abre a pasta onde ele ficou."""
+        try:
+            path = build_package(export_dir())
+        except OSError as e:
+            QMessageBox.warning(self, "App do jogo", f"Não deu para gerar o arquivo:\n{e}")
+            return
+        os.startfile(os.path.dirname(path))
+        QMessageBox.information(
+            self, "App do jogo",
+            f"Pronto: {os.path.basename(path)}\n\n"
+            "1. Arraste esse arquivo para a janela do Content Manager e clique "
+            "em instalar (o menu de três riscos, no alto).\n"
+            "2. No Content Manager: Settings → Assetto Corsa → Python Apps, "
+            "ligue 'Enable Python apps' e marque ApexView.\n"
+            "3. Na pista, leve o mouse à borda direita da tela e clique no "
+            "ícone do ApexView.\n\n"
+            "O ApexView precisa estar aberto no mesmo PC: é ele que faz a conta.")
 
     def _update_overlay(self, state: TelemetryState):
         """
-        Entrega o quadro ao overlay, a 30 Hz.
+        Entrega o quadro ao app do jogo, a 60 Hz, e à janela, a 30 Hz.
 
-        Fora da pista (box, pausa, replay, jogo fechado) ele só é avisado: quem
-        decide se some é ele, que destravado continua à vista para ser ajustado.
+        Sem nenhum dos dois na tela não há conta a fazer. Fora da pista (box,
+        pausa, replay, jogo fechado) a janela só é avisada: quem decide se some
+        é ela, que destravada continua à vista para ser ajustada.
         """
-        if self.overlay is None:
+        on_track = state.is_connected and not (state.in_pit or state.in_pit_lane
+                                               or state.is_paused or state.is_replay)
+        if self.overlay is not None:
+            self.overlay.set_on_track(on_track)
+        if not state.is_connected:
             return
-        self.overlay.set_on_track(
-            state.is_connected and not (state.in_pit or state.in_pit_lane
-                                        or state.is_paused or state.is_replay))
         self._overlay_odd_frame = not self._overlay_odd_frame
-        if not state.is_connected or not self.overlay.isVisible() or self._overlay_odd_frame:
+        window = (self.overlay is not None and self.overlay.isVisible()
+                  and not self._overlay_odd_frame)
+        in_game = self.game_app.is_open()
+        if not (window or in_game):
             return
         ghost = self.reference_ghost()
         meta = ghost.get("metadata", {})
         ref_time = meta.get("lap_time_str") or ""
         tem_referencia = self._parse_time_ms(ref_time) > 0
+        delta = state.delta_time if tem_referencia else None
+        reference = (f"{meta.get('driver') or 'Ref'} {ref_time}"
+                     if tem_referencia else "sem referência")
+        ahead_s = self.config.get("overlay_ahead_s")
         mine, theirs = self._overlay_trace.window(
             ghost.get("telemetry", {}), self.session_manager.current_lap_data,
-            state.distance_traveled, self.overlay.ahead_s)
-        self.overlay.show_frame(OverlayFrame(
-            delta=state.delta_time if tem_referencia else None,
-            reference=(f"{meta.get('driver') or 'Ref'} {ref_time}"
-                       if tem_referencia else "sem referência"),
-            mine=mine, theirs=theirs))
+            state.distance_traveled, ahead_s)
+        if window:
+            self.overlay.show_frame(OverlayFrame(
+                delta=delta, reference=reference, mine=mine, theirs=theirs))
+        if in_game:
+            self.game_app.publish(on_track, delta, reference, mine, theirs,
+                                  BEHIND_S, ahead_s)
 
     def on_engineer_voice_toggled(self, checked: bool):
         self.voice.enabled = checked
@@ -2590,6 +2627,7 @@ class DashboardMainWindow(QMainWindow):
         self.shared_laps.close()
         if self.overlay is not None:
             self.overlay.close()        # sem moldura, ninguém mais a fecharia
+        self.game_app.close()
         if self._studio_win is not None:
             self._studio_win.close()
         self.engine.stop()

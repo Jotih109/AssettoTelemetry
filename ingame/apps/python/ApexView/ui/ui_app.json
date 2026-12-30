@@ -1,0 +1,9 @@
+{
+  "name": "ApexView",
+  "version": "1.0",
+  "author": "ApexView",
+  "description": "Delta e pedais contra a volta de referência, com o que ela vai fazer nos próximos segundos. Precisa do ApexView aberto no mesmo PC.",
+  "tags": ["telemetry", "delta", "pedals"],
+  "country": null,
+  "url": null
+}

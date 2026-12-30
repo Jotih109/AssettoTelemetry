@@ -41,6 +41,12 @@ from ui import theme as T
 from ui.components import get_sector_color
 from ui.telemetry_studio import (GEAR_COLORS, CornerTableWidget, PlaybackController,
                                  TelemetryStudioWindow, TrackMapProWidget)
+import core.config as _config
+
+# As preferências de quem roda o teste não entram aqui: elas podem apontar uma
+# pasta compartilhada de verdade, e as voltas de lá apareceriam nas listas.
+_config._shared = _config.AppConfig(
+    os.path.join(tempfile.gettempdir(), "apexview-sem-config", "config.json"))
 
 app = QApplication.instance() or QApplication([])
 

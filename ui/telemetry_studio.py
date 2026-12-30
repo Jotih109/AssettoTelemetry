@@ -32,8 +32,10 @@ from PyQt5.QtGui import (
 import pyqtgraph as pg
 import numpy as np
 
+from core.config import get_config
 from core.lap_library import (LapLibrary, LapRecord, RetentionPolicy,
                               APEX_OPEN_FILTER, APEX_SAVE_FILTER,
+                              fastest_lap, fastest_own_lap,
                               suggest_apex_filename)
 from core import corner_analysis as ca
 from core import sector_analysis as sa
@@ -42,6 +44,7 @@ from core.logging_setup import log_hint
 from core.models import format_gear, raw_gear_to_display
 from ui import theme as T
 from ui.lap_report_dialog import LapReportDialog
+from ui.shared_laps import SharedLapsSync, describe
 
 
 # ---------------------------------------------------------------------------
@@ -1654,14 +1657,17 @@ class SectorsRibbonWidget(QFrame):
         root.addWidget(self.card_s3, stretch=3)
 
         self.summary_box = QFrame()
+        # Com nome: `QLabel` também é `QFrame`, e a regra geral desenhava uma
+        # moldura em cada texto, comendo a altura da linha de baixo
+        self.summary_box.setObjectName("resumoIdeal")
         self.summary_box.setStyleSheet(f"""
-            QFrame {{
+            QFrame#resumoIdeal {{
                 background-color: {T.BG_INSET};
                 border: 1px solid {T.BORDER};
                 border-radius: 4px;
             }}
         """)
-        self.summary_box.setFixedWidth(240)
+        self.summary_box.setFixedWidth(292)
         box_lay = QVBoxLayout(self.summary_box)
         box_lay.setContentsMargins(8, 4, 8, 4)
         box_lay.setSpacing(1)
@@ -2175,10 +2181,15 @@ class TelemetryStudioWindow(QMainWindow):
 
         self.setWindowTitle("ApexView — Telemetria Ponto a Ponto (MoTeC Telemetry Studio)")
         self.resize(1500, 920)
-        self.setStyleSheet(T.app_qss())
+        T.apply_app_style(self)
+
+        self.config = get_config()
+        self.shared_laps = SharedLapsSync(library, self.config, parent=self)
+        self.shared_laps.sig_imported.connect(self._on_shared_imported)
 
         self._build_ui()
         self.reload_catalog()
+        self.shared_laps.check_now()
 
         if self.tree.topLevelItemCount() == 0:
             self.load_demo_session()
@@ -2303,6 +2314,14 @@ class TelemetryStudioWindow(QMainWindow):
         btn_import.clicked.connect(self._on_import_lap)
         btn_layout.addWidget(btn_import)
 
+        btn_shared = QPushButton("📂 PASTA COMPARTILHADA")
+        btn_shared.setCursor(Qt.PointingHandCursor)
+        btn_shared.setToolTip("Escolhe a pasta de onde as voltas dos seus amigos "
+                              "chegam sozinhas, e se o seu recorde vai para lá")
+        btn_shared.setStyleSheet(btn_import.styleSheet())
+        btn_shared.clicked.connect(lambda: self.shared_laps.configure(self))
+        btn_layout.addWidget(btn_shared)
+
         btn_demo = QPushButton("⚡ CARREGAR VOLTA DEMO (MOCK)")
         btn_demo.setCursor(Qt.PointingHandCursor)
         btn_demo.setStyleSheet(f"""
@@ -2318,7 +2337,7 @@ class TelemetryStudioWindow(QMainWindow):
         #: Botões que precisam da volta gravada em disco (ver `_sync_export_buttons`)
         self._export_buttons = []
         row_actions = QHBoxLayout()
-        for text, slot in (("ATUALIZAR", self.reload_catalog),
+        for text, slot in (("ATUALIZAR", self._on_refresh_clicked),
                            ("EXPORTAR (.apex)", self._on_export_apex),
                            ("RELATÓRIO", self._on_export_report),
                            ("MoTeC", self._on_export_motec)):
@@ -2334,7 +2353,7 @@ class TelemetryStudioWindow(QMainWindow):
             """)
             b.clicked.connect(slot)
             row_actions.addWidget(b)
-            if slot != self.reload_catalog:
+            if slot != self._on_refresh_clicked:
                 self._export_buttons.append(b)
         btn_layout.addLayout(row_actions)
 
@@ -2353,13 +2372,13 @@ class TelemetryStudioWindow(QMainWindow):
         layout.setSpacing(4)
 
         top_bar = QHBoxLayout()
-        self.lbl_session_title = QLabel("Selecione uma volta para iniciar a telemetria ponto a ponto")
+        self.lbl_session_title = T.ElidedLabel("Selecione uma volta para iniciar a telemetria ponto a ponto")
         self.lbl_session_title.setFont(QFont(T.FONT_UI, 11, QFont.Bold))
         self.lbl_session_title.setStyleSheet("color: #ffffff;")
         top_bar.addWidget(self.lbl_session_title, 1)
 
         self.lbl_ideal_corners = QLabel("Ideal Teórica (Trechos): --:--.--- (Potencial na mesa: -0.000 s)")
-        self.lbl_ideal_corners.setFont(QFont(T.FONT_MONO, 9, QFont.Bold))
+        self.lbl_ideal_corners.setFont(QFont(T.FONT_UI, 9, QFont.Bold))
         self.lbl_ideal_corners.setStyleSheet("color: #00e5ff; background-color: #002b36; border: 1px solid #005b66; padding: 3px 8px;")
         top_bar.addWidget(self.lbl_ideal_corners)
 
@@ -2808,6 +2827,19 @@ class TelemetryStudioWindow(QMainWindow):
                 self.tree.blockSignals(False)
                 break
 
+    def _on_refresh_clicked(self):
+        # As voltas podem ter sido gravadas por outro programa (o dashboard)
+        self.library.refresh()
+        self.reload_catalog()
+        self.shared_laps.check_now()
+
+    def _on_shared_imported(self, records):
+        """Voltas novas da pasta compartilhada: entram sem trocar a que está aberta."""
+        self.reload_catalog()
+        if self.current_rec is not None:
+            self._select_tree_lap(self.current_rec.lap_id)
+        self.lbl_status.setText(f"📂 {describe(records)}")
+
     def reload_catalog(self):
         mode = self.combo_tree_mode.currentData() if hasattr(self, "combo_tree_mode") and self.combo_tree_mode.currentData() else "date"
         self.tree.blockSignals(True)
@@ -2857,8 +2889,7 @@ class TelemetryStudioWindow(QMainWindow):
 
         for day_k in sorted(days.keys(), reverse=True):
             day_laps = days[day_k]
-            day_timed = [r for r in day_laps if r.lap_time_ms > 0 and r.full_lap and r.valid]
-            day_best = min(day_timed, key=lambda r: r.lap_time_ms) if day_timed else None
+            day_best = fastest_own_lap(day_laps)
 
             day_display = day_laps[0].day_display if day_laps else day_k
             day_node = QTreeWidgetItem([
@@ -2879,8 +2910,7 @@ class TelemetryStudioWindow(QMainWindow):
 
             for trk_name in sorted(tracks.keys()):
                 trk_laps = tracks[trk_name]
-                trk_timed = [r for r in trk_laps if r.lap_time_ms > 0 and r.full_lap and r.valid]
-                trk_best = min(trk_timed, key=lambda r: r.lap_time_ms) if trk_timed else None
+                trk_best = fastest_own_lap(trk_laps)
 
                 trk_node = QTreeWidgetItem([
                     f"🏁 {trk_name}",
@@ -2898,8 +2928,7 @@ class TelemetryStudioWindow(QMainWindow):
 
                 for car_name in sorted(cars.keys()):
                     car_laps = cars[car_name]
-                    car_timed = [r for r in car_laps if r.lap_time_ms > 0 and r.full_lap and r.valid]
-                    car_best = min(car_timed, key=lambda r: r.lap_time_ms) if car_timed else None
+                    car_best = fastest_own_lap(car_laps)
 
                     car_node = QTreeWidgetItem([
                         f"🏎️ {car_name}",
@@ -2917,8 +2946,7 @@ class TelemetryStudioWindow(QMainWindow):
                         sessions.setdefault(sid, []).append(r)
 
                     for sid, s_laps in sessions.items():
-                        s_timed = [r for r in s_laps if r.lap_time_ms > 0 and r.full_lap and r.valid]
-                        s_best = min(s_timed, key=lambda r: r.lap_time_ms) if s_timed else None
+                        s_best = fastest_own_lap(s_laps) or fastest_lap(s_laps)
                         s_name = s_laps[0].session_display_name
 
                         sess_node = QTreeWidgetItem([
@@ -2931,7 +2959,7 @@ class TelemetryStudioWindow(QMainWindow):
 
                         for r in s_laps:
                             t_detail = r.date_str.split(" ")[-1] if r.date_str else ""
-                            lbl = r.label(with_date=False)
+                            lbl = r.label(with_date=False, with_time=False)
                             is_best = (car_best and r.lap_id == car_best.lap_id)
                             if is_best:
                                 lbl = f"★ {lbl}"
@@ -2951,8 +2979,7 @@ class TelemetryStudioWindow(QMainWindow):
 
         for trk_name in sorted(tracks.keys()):
             trk_laps = tracks[trk_name]
-            trk_timed = [r for r in trk_laps if r.lap_time_ms > 0 and r.full_lap and r.valid]
-            trk_best = min(trk_timed, key=lambda r: r.lap_time_ms) if trk_timed else None
+            trk_best = fastest_own_lap(trk_laps)
 
             trk_node = QTreeWidgetItem([
                 f"🏁 {trk_name}",
@@ -2972,8 +2999,7 @@ class TelemetryStudioWindow(QMainWindow):
 
             for car_name in sorted(cars.keys()):
                 car_laps = cars[car_name]
-                car_timed = [r for r in car_laps if r.lap_time_ms > 0 and r.full_lap and r.valid]
-                car_best = min(car_timed, key=lambda r: r.lap_time_ms) if car_timed else None
+                car_best = fastest_own_lap(car_laps)
 
                 car_node = QTreeWidgetItem([
                     f"🏎️ {car_name}",
@@ -3016,7 +3042,7 @@ class TelemetryStudioWindow(QMainWindow):
 
                         for r in s_laps:
                             t_detail = r.date_str.split(" ")[-1] if r.date_str else ""
-                            lbl = r.label(with_date=False)
+                            lbl = r.label(with_date=False, with_time=False)
                             is_best = (car_best and r.lap_id == car_best.lap_id)
                             if is_best:
                                 lbl = f"★ {lbl}"
@@ -3036,8 +3062,7 @@ class TelemetryStudioWindow(QMainWindow):
 
         for car_name in sorted(cars.keys()):
             car_laps = cars[car_name]
-            car_timed = [r for r in car_laps if r.lap_time_ms > 0 and r.full_lap and r.valid]
-            car_best = min(car_timed, key=lambda r: r.lap_time_ms) if car_timed else None
+            car_best = fastest_own_lap(car_laps)
 
             car_node = QTreeWidgetItem([
                 f"🏎️ {car_name}",
@@ -3057,8 +3082,7 @@ class TelemetryStudioWindow(QMainWindow):
 
             for trk_name in sorted(tracks.keys()):
                 trk_laps = tracks[trk_name]
-                trk_timed = [r for r in trk_laps if r.lap_time_ms > 0 and r.full_lap and r.valid]
-                trk_best = min(trk_timed, key=lambda r: r.lap_time_ms) if trk_timed else None
+                trk_best = fastest_own_lap(trk_laps)
 
                 trk_node = QTreeWidgetItem([
                     f"🏁 {trk_name}",
@@ -3099,7 +3123,7 @@ class TelemetryStudioWindow(QMainWindow):
 
                         for r in s_laps:
                             t_detail = r.date_str.split(" ")[-1] if r.date_str else ""
-                            lbl = r.label(with_date=False)
+                            lbl = r.label(with_date=False, with_time=False)
                             is_best = (trk_best and r.lap_id == trk_best.lap_id)
                             if is_best:
                                 lbl = f"★ {lbl}"
@@ -3179,7 +3203,7 @@ class TelemetryStudioWindow(QMainWindow):
         self._populate_ref_combos()
         self._set_reference(self.combo_ref.currentData())
         self.lbl_session_title.setText(
-            f"{track}  ·  {car}  ·  Volta {rec.lap_number} ({rec.lap_time_str})")
+            f"{track}  ·  {car}  ·  Volta {rec.lap_number} ({rec.lap_time_str}){rec.owner_tag}")
         self._refresh_all_views(new_lap=True)
 
     def _populate_ref_combos(self):
@@ -3210,7 +3234,8 @@ class TelemetryStudioWindow(QMainWindow):
                 continue
             if best and r.lap_id == best.lap_id:
                 continue
-            self.combo_ref.addItem(f"Volta {r.lap_number} ({r.lap_time_str}) - {r.date_str}", r)
+            self.combo_ref.addItem(
+                f"Volta {r.lap_number} ({r.lap_time_str}) - {r.date_str}{r.owner_tag}", r)
 
         self.combo_ref.setCurrentIndex(1 if self.combo_ref.count() > 1 else 0)
         self.combo_ref.blockSignals(False)
@@ -3531,12 +3556,17 @@ class TelemetryStudioWindow(QMainWindow):
             QMenu::item:selected {{ background-color: {T.BG_HEADER}; color: #ffffff; }}
         """)
         act_export = menu.addAction("📦 Exportar Pacote de Volta (.apex)")
+        act_publish = menu.addAction("📂 Publicar na Pasta Compartilhada")
         act_report = menu.addAction("📊 Relatório de Desempenho")
-        for act in (act_export, act_report):
+        for act in (act_export, act_publish, act_report):
             act.setEnabled(not self._is_demo(self.current_rec))
         action = menu.exec_(self.tree.viewport().mapToGlobal(pos))
         if action == act_export:
             self._on_export_apex()
+        elif action == act_publish and self._can_export():
+            self.lbl_status.setText(self.shared_laps.publish_now(
+                [(self.current_track or self.current_rec.track,
+                  self.current_car or self.current_rec.car, self.current_rec)], self))
         elif action == act_report:
             self._on_export_report()
 
@@ -3563,7 +3593,8 @@ class TelemetryStudioWindow(QMainWindow):
             suggest_apex_filename(track, car, self.current_rec), APEX_SAVE_FILTER)
         if not path:
             return
-        if self.library.export_lap_file(track, car, self.current_rec, path):
+        if self.library.export_lap_file(track, car, self.current_rec, path,
+                                        driver=self.config.get("driver_name")):
             self.lbl_status.setText(f"Pacote .apex exportado: {os.path.basename(path)}")
         else:
             self.lbl_status.setText(f"Erro ao exportar pacote .apex (detalhes em {log_hint()}).")

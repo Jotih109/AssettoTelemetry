@@ -593,7 +593,12 @@ class TestDashboard(unittest.TestCase):
         w = self.win
         self.assertEqual((w.btn_export.text(), w.btn_open_studio.text()), ("PNG", "PÓS"))
         self.assertFalse(w.lbl_graph_legend.isVisible())
+        # Mais um botão na barra (OVERLAY): quem cede é o título, não a escolha
+        self.assertFalse(w.lap_selector.lbl_title.isVisible())
+        self.assertEqual(w.ghost_selector.lbl_title.text(), "REF.")
         w.resize(1920, 1000)
+        self.assertTrue(w.lap_selector.lbl_title.isVisible())
+        self.assertEqual(w.ghost_selector.lbl_title.text(), "REFERÊNCIA")
         self.assertEqual(w.btn_open_studio.text(), "TELEMETRIA (PÓS)")
         self.assertTrue(w.lbl_graph_legend.isVisible())
         w.resize(1400, 850)

@@ -37,7 +37,8 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from core import corner_analysis as ca
-from core.lap_library import LapLibrary, LapRecord, read_json_file, write_bytes_atomic
+from core.lap_library import (LapLibrary, LapRecord, is_imported_id,
+                              read_json_file, write_bytes_atomic)
 
 #: Versão do formato. Arquivo de outra versão é descartado e refeito.
 SCHEMA_VERSION = 1
@@ -209,6 +210,15 @@ class CornerBestStore:
             if best is not None and best.section_s > 0:
                 bests[best.index] = best
         vistas = [x for x in data.get("seen_laps", []) if isinstance(x, str)]
+
+        # Volta importada já contou como do piloto, e as curvas dela ficaram
+        # gravadas aqui como as melhores DELE. Saem, e o catálogo é relido para
+        # achar a passagem do próprio piloto que elas tinham substituído.
+        alheias = [i for i, b in bests.items() if is_imported_id(b.lap_id)]
+        if alheias:
+            for i in alheias:
+                del bests[i]
+            vistas = []
         return bests, vistas, str(data.get("map_signature") or "")
 
     def load(self, track: str, car: str,
@@ -302,7 +312,8 @@ class CornerBestStore:
         candidatas = [r for r in self.library.records(track, car,
                                                       only_full=True,
                                                       only_valid=True)
-                      if r.lap_id not in ja_vista]
+                      # O coach cobra o que VOCÊ já fez, não o que um amigo fez
+                      if r.lap_id not in ja_vista and not r.imported]
         candidatas.sort(key=lambda r: r.lap_time_ms)
         candidatas = candidatas[:max_laps]
 

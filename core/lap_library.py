@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import os
 import re
 import tempfile
@@ -51,7 +52,7 @@ import zlib
 from collections import OrderedDict
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 import numpy as np
 
@@ -187,8 +188,13 @@ class LapRecord:
     manual_save: bool = False
     #: Protegida da limpeza automática
     pinned: bool = False
-    #: Volta importada externamente (pacote .apex)
+    #: Volta importada externamente (pacote .apex). Serve de REFERÊNCIA como
+    #: qualquer outra, mas não é do piloto: não vira Personal Best.
     imported: bool = False
+    #: Quem deu a volta importada, quando o pacote diz. Aparece na lista no
+    #: lugar de "importada". Vazio nas do próprio piloto: o nome dele só entra
+    #: no pacote que ele exporta.
+    driver: str = ""
     #: Arquivo herdado de versão anterior (JSON solto, sem compressão)
     legacy: bool = False
     #: Giro máximo do carro (bloco estático do jogo). 0 = volta gravada antes
@@ -212,6 +218,11 @@ class LapRecord:
         a pista não é meta que se consiga repetir.
         """
         return self.valid and self.is_timed_full
+
+    @property
+    def owner_tag(self) -> str:
+        """` [Ana]` na volta de outra pessoa; vazio nas do próprio piloto."""
+        return f" [{self.driver or 'importada'}]" if self.imported else ""
 
     @property
     def day_key(self) -> str:
@@ -277,11 +288,16 @@ class LapRecord:
         except (ValueError, TypeError):
             return ""
 
-    def label(self, *, with_date: bool = True) -> str:
-        """Texto curto para o combo de referência e listas."""
-        parts = [f"Volta {self.lap_number}" if self.lap_number else "Volta",
-                 self.lap_time_str or "--:--.---"]
-        text = " — ".join(parts)
+    def label(self, *, with_date: bool = True, with_time: bool = True) -> str:
+        """
+        Texto curto para o combo de referência e listas.
+
+        `with_time=False` é para a lista que já tem uma coluna de tempo: repetido
+        ali, ele empurrava para fora da vista o nome de quem deu a volta.
+        """
+        text = f"Volta {self.lap_number}" if self.lap_number else "Volta"
+        if with_time:
+            text += f" — {self.lap_time_str or '--:--.---'}"
         if self.pit_lap:
             # Texto, não emoji: este rótulo também é impresso em console
             # (testes, log) e o Windows costuma vir em cp1252.
@@ -290,8 +306,7 @@ class LapRecord:
             text += " ⚠"
         if self.pinned:
             text = "📌 " + text
-        if getattr(self, "imported", False):
-            text += " [importada]"
+        text += self.owner_tag
         if with_date and self.date_str:
             text += f"  ({self.date_str})"
         return text
@@ -309,6 +324,46 @@ class LapRecord:
     def to_dict(self) -> dict:
         return asdict(self)
 
+    def fingerprint(self) -> str:
+        """
+        Identidade da volta, a mesma em qualquer computador.
+
+        O `lap_id` muda a cada importação. Isto sai do que viaja junto com ela
+        no pacote, e é como se sabe que a volta na pasta compartilhada é uma
+        que já está aqui — inclusive a que o próprio piloto publicou.
+        """
+        return "|".join((
+            clean_name(self.track, "UnknownTrack").casefold(),
+            clean_name(self.car, "UnknownCar").casefold(),
+            self.timestamp, str(self.lap_time_ms), str(self.lap_number),
+            str(self.points)))
+
+
+#: Começo do `lap_id` de toda volta importada
+IMPORTED_ID_PREFIX = "imp_"
+
+
+def is_imported_id(lap_id: str) -> bool:
+    """A volta veio de um pacote? Para quem só guardou o id dela."""
+    return str(lap_id or "").startswith(IMPORTED_ID_PREFIX)
+
+
+def fastest_lap(laps: Iterable[LapRecord]) -> Optional[LapRecord]:
+    """A mais rápida das que servem de referência, de quem quer que seja."""
+    return min((r for r in laps if r.is_reference_material),
+               key=lambda r: r.lap_time_ms, default=None)
+
+
+def fastest_own_lap(laps: Iterable[LapRecord]) -> Optional[LapRecord]:
+    """
+    A mais rápida do PRÓPRIO piloto.
+
+    A volta de um amigo é para comparar. Contada aqui, ela virava o Personal
+    Best: o delta passava a perseguir um tempo que o piloto nunca fez, e o
+    recorde dele sumia da tela.
+    """
+    return fastest_lap(r for r in laps if not r.imported)
+
 
 # ---------------------------------------------------------------------------
 # Utilidades de arquivo
@@ -323,6 +378,20 @@ REPLACE_RETRY_S = (0.01, 0.02, 0.04, 0.08)
 _RESERVED_NAMES = ({"CON", "PRN", "AUX", "NUL"}
                    | {f"COM{i}" for i in range(1, 10)}
                    | {f"LPT{i}" for i in range(1, 10)})
+
+
+#: Nome de piloto maior que isto não cabe no seletor de referência
+MAX_DRIVER_NAME = 24
+
+
+def clean_driver(name) -> str:
+    """
+    Nome de piloto que se possa mostrar e usar em nome de arquivo.
+
+    Vem do pacote de outra pessoa. Sem `<` e `>` porque dica de tela e
+    relatório interpretam HTML.
+    """
+    return clean_name(str(name or "")[:200], "")[:MAX_DRIVER_NAME].strip()
 
 
 def clean_name(name: str, fallback: str) -> str:
@@ -456,12 +525,64 @@ def read_json_file(path: str, quarantine_corrupt: bool = False):
         return None
 
 
+#: Limites de um pacote vindo de fora. Uma volta de 10 min em Nordschleife tem
+#: uns 2 MB comprimidos e 10 MB abertos; o que passar disto não é uma volta.
+MAX_PACKAGE_BYTES = 16 * 1024 * 1024
+MAX_PACKAGE_JSON_BYTES = 128 * 1024 * 1024
+
+
+def read_lap_package(path: str) -> Optional[dict]:
+    """
+    Lê um pacote de volta feito por outra pessoa. None se não servir.
+
+    Separado de `read_json_file` porque aqui o arquivo não é nosso: o tamanho
+    aberto é limitado (poucos KB comprimidos podem virar gigabytes) e arquivo
+    ilegível não é notícia — numa pasta sincronizada é só o que ainda não
+    terminou de baixar.
+    """
+    try:
+        if os.path.getsize(path) > MAX_PACKAGE_BYTES:
+            return None
+        with open(path, "rb") as f:
+            comprimido = f.read(2) == b"\x1f\x8b"
+        with (gzip.open if comprimido else open)(path, "rb") as f:
+            blob = f.read(MAX_PACKAGE_JSON_BYTES + 1)
+        if len(blob) > MAX_PACKAGE_JSON_BYTES:
+            return None
+        data = json.loads(blob)
+    except (OSError, ValueError, EOFError, zlib.error, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _healthy_channels(telemetry: dict) -> dict:
+    """
+    Só os canais que dá para desenhar: números de verdade, um por amostra.
+
+    Canal de texto, com `NaN` ou mais curto que o tempo derrubava o gráfico
+    muito depois da importação, longe de quem pudesse ligar uma coisa à outra.
+    """
+    n = len(telemetry.get("times") or [])
+    out = {}
+    for key, values in telemetry.items():
+        if not isinstance(values, list) or len(values) != n:
+            continue
+        try:
+            arr = np.asarray(values, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if arr.shape == (n,) and np.isfinite(arr).all():
+            out[key] = values
+    return out
+
+
 def _as_float(value) -> float:
     """Número do metadado, ou 0.0 quando ausente ou ilegível."""
     try:
-        return float(value or 0.0)
+        numero = float(value or 0.0)
     except (TypeError, ValueError):
         return 0.0
+    return numero if math.isfinite(numero) else 0.0
 
 
 def write_json_gzip_atomic(path: str, data: dict) -> bool:
@@ -574,6 +695,15 @@ class LapLibrary:
         if only_full:
             recs = [r for r in recs if r.is_timed_full]
         return recs
+
+    def refresh(self) -> None:
+        """
+        Esquece os índices em memória: a próxima consulta relê o disco.
+
+        É como a análise pós-sessão enxerga as voltas que o dashboard, que é
+        outro programa, gravou depois de ela ser aberta.
+        """
+        self._index_cache.clear()
 
     def find(self, track: str, car: str, lap_id: str) -> Optional[LapRecord]:
         for rec in self.records(track, car):
@@ -697,6 +827,7 @@ class LapLibrary:
             pinned=bool(meta.get("pinned", False)),
             imported=bool(meta.get("imported", False)),
             max_rpm=_as_float(meta.get("max_rpm")),
+            driver=clean_driver(meta.get("driver")),
         )
 
     def max_rpm_for(self, track: str, car: str,
@@ -886,6 +1017,8 @@ class LapLibrary:
                 "valid": rec.valid,
                 "pit_lap": rec.pit_lap,
                 "lap_id": rec.lap_id,
+                "imported": rec.imported,
+                "driver": rec.driver,
             },
             "telemetry": telemetry,
         }
@@ -895,15 +1028,17 @@ class LapLibrary:
     def personal_best(self, track: str, car: str,
                       *, require_valid: bool = True) -> Optional[LapRecord]:
         """
-        Volta mais rápida que serve de referência: inteira, com tempo e —
-        por padrão — limpa.
+        Volta mais rápida DO PILOTO que serve de referência: inteira, com
+        tempo e — por padrão — limpa. Volta importada fica de fora (ver
+        `fastest_own_lap`).
 
         Ao contrário do antigo `best_lap_ghost.json`, aqui o Personal Best é
         DERIVADO do catálogo. Bater o recorde não apaga o anterior: ele
         continua na lista, e você pode voltar a usá-lo como referência.
         """
         candidates = [r for r in self.records(track, car)
-                      if r.is_timed_full and (r.valid or not require_valid)]
+                      if r.is_timed_full and not r.imported
+                      and (r.valid or not require_valid)]
         if not candidates:
             return None
         return min(candidates, key=lambda r: r.lap_time_ms)
@@ -918,19 +1053,19 @@ class LapLibrary:
         Voltas agrupadas por sessão, da mais recente para a mais antiga.
 
         Cada item: ``{"session_id", "date_str", "laps": [LapRecord, ...],
-        "best": LapRecord|None}``.
+        "best": LapRecord|None}``. A melhor é a do piloto; numa sessão só de
+        voltas importadas, a melhor de quem as deu.
         """
         grouped: "OrderedDict[str, List[LapRecord]]" = OrderedDict()
         for rec in self.records(track, car):
             grouped.setdefault(rec.session_id or rec.timestamp[:10], []).append(rec)
         out = []
         for sid, laps in grouped.items():
-            timed = [r for r in laps if r.is_reference_material]
             out.append({
                 "session_id": sid,
                 "date_str": laps[0].date_str if laps else "",
                 "laps": laps,
-                "best": min(timed, key=lambda r: r.lap_time_ms) if timed else None,
+                "best": fastest_own_lap(laps) or fastest_lap(laps),
             })
         return out
 
@@ -955,12 +1090,11 @@ class LapLibrary:
                 recs = self.records(track, car)
                 if not recs:
                     continue
-                timed = [r for r in recs if r.is_reference_material]
                 out.append({
                     "track": track,
                     "car": car,
                     "laps": len(recs),
-                    "best": min(timed, key=lambda r: r.lap_time_ms) if timed else None,
+                    "best": fastest_own_lap(recs),
                     "bytes": self.disk_usage(track, car),
                 })
         return out
@@ -1139,12 +1273,16 @@ class LapLibrary:
             return False
 
     def export_lap_file(self, track: str, car: str, rec: LapRecord,
-                        output_path: str) -> bool:
+                        output_path: str, driver: str = "") -> bool:
         """
         Empacota a telemetria .json.gz e os metadados do índice em um arquivo portátil
         .apex (ou .lap.json.gz).
+
+        `driver` é o nome que o piloto escolheu mostrar. Volta que já tem dono
+        (a de um amigo, repassada) continua sendo dele.
         """
-        telemetry = self.load_telemetry(track, car, rec)
+        # Sem cache: pode ser chamado fora da thread da interface, e o cache é dela
+        telemetry = self.load_telemetry(track, car, rec, cache=False)
         if not telemetry:
             print(f"[LapLibrary] Telemetria não encontrada para volta {rec.lap_id}")
             return False
@@ -1158,7 +1296,9 @@ class LapLibrary:
             "format": "apex_lap_package",
             "schema_version": 1,
             "exported_at": datetime.now().isoformat(timespec="seconds"),
-            "metadata": rec.to_dict(),
+            "metadata": {**rec.to_dict(),
+                         "driver": rec.driver or ("" if rec.imported
+                                                  else clean_driver(driver))},
             "telemetry": compact_telemetry(telemetry)
         }
 
@@ -1186,11 +1326,31 @@ class LapLibrary:
             print(f"[LapLibrary] Arquivo de importação inexistente: {file_path}")
             return None
 
-        data = read_json_file(file_path)
-        if not isinstance(data, dict):
+        data = read_lap_package(file_path)
+        if data is None:
             print(f"[LapLibrary] Arquivo de volta inválido ou ilegível: {file_path}")
             return None
+        return self.import_lap_package(data, file_path)
 
+    def import_lap_package(self, data: dict, file_path: str = "",
+                           lap_id: str = "") -> Optional[LapRecord]:
+        """
+        A importação propriamente dita, de um pacote já lido.
+
+        Metadado com tipo impossível recusa o pacote em vez de estourar: quem
+        escreveu o arquivo foi outro programa, ou outra pessoa.
+
+        Com `lap_id`, a volta fica com esse id; se ele já existe em disco, foi
+        outra janela do app que a trouxe, e vale a que está lá.
+        """
+        try:
+            return self._import_package(data, file_path, lap_id)
+        except (TypeError, ValueError, OverflowError, AttributeError) as e:
+            print(f"[LapLibrary] Pacote com metadados inválidos ({e}): {file_path}")
+            return None
+
+    def _import_package(self, data: dict, file_path: str,
+                        fixed_id: str = "") -> Optional[LapRecord]:
         # O bloco de metadados é opcional (um arquivo só com telemetria ainda
         # dá uma volta importável, sem pista nem tempo conhecidos); o de
         # telemetria, não — sem ele não há volta nenhuma.
@@ -1207,6 +1367,10 @@ class LapLibrary:
         if not times or not isinstance(times, list) or len(times) < 5:
             print(f"[LapLibrary] Telemetria sem amostras de tempo suficientes: {file_path}")
             return None
+        telemetry = _healthy_channels(telemetry)
+        if "times" not in telemetry:
+            print(f"[LapLibrary] Tempo da telemetria ilegível: {file_path}")
+            return None
 
         raw_track = str(meta.get("track") or "UnknownTrack")
         raw_car = str(meta.get("car") or "UnknownCar")
@@ -1219,11 +1383,23 @@ class LapLibrary:
 
         now_str = datetime.now().strftime("%Y%m%d-%H%M%S")
         lap_num = int(meta.get("lap_number", 0) or 0)
-        base_id = _SAFE_ID.sub("_", f"imp_{now_str}_L{lap_num:03d}" if lap_num else f"imp_{now_str}")
-        lap_id, rel_file = self._unique_lap_id(track, car, base_id)
+        base_id = _SAFE_ID.sub("_", f"{IMPORTED_ID_PREFIX}{now_str}"
+                                + (f"_L{lap_num:03d}" if lap_num else ""))
+        if fixed_id:
+            lap_id = _SAFE_ID.sub("_", fixed_id)
+            rel_file = f"laps/{lap_id}.json.gz"
+            if os.path.exists(os.path.join(folder, rel_file)):
+                self.records(track, car, reload=True)
+                return self.find(track, car, lap_id)
+        else:
+            lap_id, rel_file = self._unique_lap_id(track, car, base_id)
 
-        lap_time_str = str(meta.get("lap_time_str") or "--:--.---")
-        sector_times_ms = list(meta.get("sector_times_ms", [0, 0, 0]))[:3]
+        from core.session_manager import parse_lap_time_ms  # import tardio: ciclo
+        lap_time_str = str(meta.get("lap_time_str") or "")
+        if parse_lap_time_ms(lap_time_str) <= 0:
+            lap_time_str = "--:--.---"
+        sector_times_ms = [int(ms) for ms in
+                           (meta.get("sector_times_ms") or [0, 0, 0])[:3]]
         if len(sector_times_ms) < 3:
             sector_times_ms += [0] * (3 - len(sector_times_ms))
 
@@ -1234,7 +1410,8 @@ class LapLibrary:
             "lap_id": lap_id,
             "lap_time_str": lap_time_str,
             "sector_times_ms": sector_times_ms,
-            "timestamp": meta.get("timestamp") or datetime.now().isoformat(timespec="seconds"),
+            "timestamp": str(meta.get("timestamp")
+                             or datetime.now().isoformat(timespec="seconds")),
             "lap_number": lap_num,
             "session_id": str(meta.get("session_id") or "imported"),
             "session_type": str(meta.get("session_type") or "Imported"),
@@ -1246,6 +1423,7 @@ class LapLibrary:
             # segunda tranca invisível, e desafixar não faria mais efeito.
             "pinned": True,
             "imported": True,
+            "driver": clean_driver(meta.get("driver")),
         })
 
         lap_payload = {
@@ -1334,10 +1512,14 @@ class LapLibrary:
         # separada para `imported` faria o alfinete não desgrudar nunca: o
         # piloto desafixaria pela tela e a volta continuaria protegida.
         keep_ids.update(r.lap_id for r in recs if r.pinned or r.manual_save)
+        # Importada não ocupa vaga do piloto: vinte voltas de amigos, todas
+        # recentes ou todas rápidas, apagariam vinte das dele.
         # As mais recentes (a lista já vem da mais nova para a mais velha)
-        keep_ids.update(r.lap_id for r in recs[:pol.keep_recent])
+        disputam = [r for r in recs if not (r.imported and r.pinned)]
+        keep_ids.update(r.lap_id for r in disputam[:pol.keep_recent])
         # As mais rápidas válidas e inteiras
-        timed = sorted((r for r in recs if r.is_reference_material and r.valid),
+        timed = sorted((r for r in recs
+                        if r.is_reference_material and not r.imported),
                        key=lambda r: r.lap_time_ms)
         keep_ids.update(r.lap_id for r in timed[:pol.keep_best])
 

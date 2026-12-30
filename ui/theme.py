@@ -14,9 +14,9 @@ Use `panel_qss()` para a moldura, `channel_row()` para uma linha
 "NOME .... VALOR un" e as constantes de cor para qualquer coisa dinâmica.
 """
 
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFont
+from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QVBoxLayout
+from PyQt5.QtCore import QSize, Qt
+from PyQt5.QtGui import QFont, QPainter, QPalette
 
 # ---------------------------------------------------------------------------
 # Cores
@@ -98,14 +98,29 @@ def inset_qss(border=BORDER_SOFT) -> str:
     return f"background-color: {BG_INSET}; border: 1px solid {border}; border-radius: 0px;"
 
 
+def apply_app_style(window) -> None:
+    """
+    Aparência padrão de uma janela do app: a folha de estilo e a fonte base.
+
+    A fonte vai pelo `QApplication`, e NÃO por um `font-family` em `QWidget` na
+    folha: no Qt a folha de estilo ganha do `setFont`, e a regra geral trocava
+    por Segoe UI todos os números que `f_value` e `f_big` pedem em Consolas.
+    """
+    app = QApplication.instance()
+    if app is not None and app.font().family() != FONT_UI:
+        fonte = app.font()              # mantém o tamanho do sistema
+        fonte.setFamily(FONT_UI)
+        app.setFont(fonte)
+    window.setStyleSheet(app_qss())
+
+
 def app_qss() -> str:
-    """Folha de estilo global da janela."""
+    """Folha de estilo global da janela. Sem fonte: ver `apply_app_style`."""
     return f"""
         QMainWindow {{ background-color: {BG_APP}; }}
         QWidget {{
             background-color: {BG_APP};
             color: {TXT_VALUE};
-            font-family: "{FONT_UI}";
         }}
         QToolTip {{
             background-color: {BG_PANEL}; color: {TXT_VALUE};
@@ -201,7 +216,34 @@ def channel_row(name: str, value: str = "--", unit: str = "",
 
     row.lbl_value = lbl_val
     row.lbl_name = lbl_name
+    row.lbl_unit = lbl_unit if unit else None
     return row, lbl_val
+
+
+class ElidedLabel(QLabel):
+    """
+    Rótulo de uma linha que encurta com "…" em vez de alargar a janela.
+
+    Um `QLabel` comum exige a largura do texto inteiro: "pista · carro · volta"
+    na barra do estúdio impunha 2.200 px de largura mínima, mais do que um
+    monitor Full HD. O texto completo fica na dica ao passar o mouse.
+    """
+
+    def setText(self, text: str):
+        super().setText(text)
+        self.setToolTip(text)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(120, super().minimumSizeHint().height())
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setPen(self.palette().color(QPalette.WindowText))
+        painter.setFont(self.font())
+        area = self.contentsRect()
+        painter.drawText(area, int(self.alignment() | Qt.AlignVCenter),
+                         self.fontMetrics().elidedText(self.text(), Qt.ElideRight,
+                                                       area.width()))
 
 
 def set_style(widget, qss: str) -> bool:

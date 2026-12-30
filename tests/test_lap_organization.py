@@ -16,6 +16,12 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PyQt5.QtWidgets import QApplication
 from core.lap_library import LapLibrary, LapRecord, RetentionPolicy
 from ui.telemetry_studio import TelemetryStudioWindow
+import core.config as _config
+
+# As preferências de quem roda o teste não entram aqui: elas podem apontar uma
+# pasta compartilhada de verdade, e as voltas de lá apareceriam nas listas.
+_config._shared = _config.AppConfig(
+    os.path.join(tempfile.gettempdir(), "apexview-sem-config", "config.json"))
 
 
 def test_lap_record_metadata():

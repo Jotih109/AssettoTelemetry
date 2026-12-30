@@ -56,7 +56,9 @@ Os quatro também abrem com dois cliques. Sem console à vista, o que eles têm 
 | [Fim de semana](#-fim-de-semana-de-corrida-múltiplas-sessões) | T1, T2, T3, classificação e corrida |
 | [Engenheiro de pista](#-engenheiro-de-pista-análise-por-regras--voz) | o balanço da volta, com voz |
 | [Análise curva a curva](#-análise-curva-a-curva-turn-by-turn) | ponto de freada, $V_{min}$, retomada |
+| [**Overlay sobre o jogo**](#-overlay-sobre-o-jogo) | delta e pedais da referência por cima do jogo |
 | [Biblioteca de voltas](#-biblioteca-de-voltas-histórico-e-exportação) | como as voltas são guardadas |
+| [**Pasta compartilhada**](#-pasta-compartilhada-com-os-amigos) | as voltas dos seus amigos chegam sozinhas |
 | [**Estação MoTeC (`ApexView_POS.pyw`)**](#-estação-de-telemetria-ponto-a-ponto-apexview_pospyw) | **telemetria forense, dual overlay, delta contínuo, GG scatter e catálogo hierárquico** |
 | [Análise pós-sessão](#-tela-de-análise-pós-sessão-mapapyw) | comparar até 4 voltas, offline |
 | [**Relatórios de desempenho**](#-relatórios-de-desempenho--diagnóstico-causal-onde-melhorar-e-por-quê) | pontos positivos, negativos, onde melhorar e por quê |
@@ -160,11 +162,11 @@ Três decisões explicam quase todo o resto do desenho:
 ### 🏆 Sistema de Referência (Ghost) & Métricas de Topo
 - **Seletor de Referência — qualquer volta gravada serve.** Além dos modos fixos, o combo lista as voltas desta sessão e as voltas gravadas em outros dias. Dá para comparar o carro de hoje com o de semana passada, ou perseguir aquela volta específica que saiu redonda.
   - **Automática:** a referência **mais rápida** que existir (melhor volta da sessão ou Personal Best, o que for menor). Num dia ruim isso importa: comparar com a melhor volta *de hoje* deixaria o delta verde enquanto você anda segundos abaixo do que já fez naquele carro. **Exceção na corrida:** ali vale a melhor volta *daquela* sessão — perseguir a volta de classificação com tanque cheio e pneu usado daria "+2 segundos" a corrida inteira, sem dizer nada sobre a volta que acabou.
-  - **Personal Best:** a volta mais rápida do catálogo para esta pista e este carro.
+  - **Personal Best:** a **sua** volta mais rápida do catálogo para esta pista e este carro. Volta importada não conta.
   - **Melhor da sessão:** a melhor volta limpa e inteira desde que o app abriu.
   - **Volta Ideal Teórica (Theoretical Best):** combinação dos melhores setores individuais (S1, S2, S3).
   - **Nenhuma:** sem ghost e **sem delta**. Desativa de verdade — antes essa opção só escondia as curvas e continuava medindo o delta contra o session best, um número que o piloto não tinha pedido.
-  - **Uma volta específica:** cada item mostra tempo, data e um aviso quando a volta é suja; o tooltip traz os setores, o número de pontos e se ela tem o canal de marcha.
+  - **Uma volta específica:** cada item mostra tempo, data e um aviso quando a volta é suja; o tooltip traz os setores, o número de pontos e se ela tem o canal de marcha. Volta de outra pessoa traz o nome dela entre colchetes.
 - **A escolha é lembrada** entre sessões (`config.json`), e acompanha a VOLTA, não a posição na lista: uma volta nova empurra o resto para baixo sem trocar a sua referência.
 - **Volta suja não vira referência.** Cortar a pista (três rodas fora, a mesma régua do AC) ou tomar penalidade marca a volta como inválida: ela é gravada e aparece no histórico com ⚠, mas nunca vira Personal Best nem ghost. Perseguir um tempo que só saiu cortando a grama não ajuda ninguém.
 - **Métricas Superiores:**
@@ -324,6 +326,20 @@ No catálogo, cada sessão fica **agrupada e identificável**: a tela de anális
 
 ---
 
+### 🪟 Overlay sobre o jogo
+Uma janelinha sem moldura por cima do Assetto Corsa ([ui/overlay.py](ui/overlay.py)), com o que se consegue ler guiando:
+
+- **Delta** em número grande e em barra: verde para a direita quando você ganha, vermelho para a esquerda quando perde. A barra enche com 1 segundo.
+- **Pedais contra a referência:** linha cheia é você, tracejada é a referência, e a linha branca é onde o carro está. À direita dela aparece o que a referência **vai fazer nos próximos 4 segundos** — a freada vem preenchida em vermelho, e dá para vê-la chegando. As voltas são casadas por distância, não pelo relógio, e na reta dos boxes a freada da curva 1 já aparece.
+
+**Como usar:** o botão **OVERLAY** do dashboard liga e desliga. Ele abre destravado (moldura laranja): arraste, puxe o canto para redimensionar e dê **duplo clique para travar**. Travado, o clique passa direto para o jogo e a janela some sozinha no box, na pausa, no replay e com o jogo fechado. Para destravar, botão direito no **OVERLAY**. Posição, tamanho e trava ficam no `config.json`.
+
+**Limites:** o jogo precisa estar em **janela ou janela sem borda** — em tela cheia exclusiva nada aparece por cima dele — e o overlay não aparece dentro do visor de VR. Nada é instalado no jogo.
+
+> É uma primeira versão, feita para ser trocada: a conta (`PedalTrace`), os dados do quadro (`OverlayFrame`) e o desenho (`OverlayWindow.paint`) não dependem um do outro.
+
+---
+
 ### 📋 Biblioteca de Voltas, Histórico e Exportação
 - **Tabela de Histórico de Voltas:** Lista completa das voltas da sessão com S1, S2, S3, tempo total e $\Delta$ Best, destacando a volta mais rápida e marcando as sujas com ⚠ (que não concorrem a melhor volta).
 - **Catálogo de voltas** ([core/lap_library.py](core/lap_library.py)) — a gravação foi refeita em torno de três ideias:
@@ -341,8 +357,20 @@ No catálogo, cada sessão fica **agrupada e identificável**: a tela de anális
 
 ---
 
+### 📂 Pasta compartilhada com os amigos
+Uma pasta que vocês sincronizam (Google Drive, OneDrive, Syncthing, rede local) e onde cada um deixa voltas em `.apex` ([core/shared_laps.py](core/shared_laps.py)). O app traz sozinho as que ainda não tem, e elas entram no seletor de referência com o nome de quem as deu: `Volta 7 — 1:31.200 [Ana]`.
+
+- **Ligar:** botão **📂 PASTA COMPARTILHADA**, na análise pós-sessão ou no estúdio. Escolha a pasta e, se for publicar, um nome. Se o dashboard já estava aberto em outro programa, ele só percebe a escolha na próxima abertura (pelo estúdio aberto dentro dele, na hora).
+- **Receber:** o dashboard olha a pasta a cada 30 segundos, mas só com o carro **fora da pista** (box, pausa, menu), para não atrapalhar o delta. As outras telas olham ao abrir e no **ATUALIZAR**.
+- **Publicar:** clique com o botão direito numa volta e escolha *Publicar na Pasta Compartilhada*. Para o seu recorde ir sozinho, marque a opção no diálogo (vem desligada): ele usa um arquivo só por pista e carro, trocado a cada recorde.
+- **A volta do amigo é referência, não recorde seu.** Ela não vira Personal Best, não ensina o coach (que cobra o que *você* já fez) e não ocupa vaga na retenção das suas voltas.
+- **Apagar é definitivo:** a volta que você apagou não volta na próxima olhada. E o app nunca apaga nem altera arquivo dos outros na pasta.
+- **O seu nome** é o que você escrever no diálogo. O nome que está no jogo nunca é usado sozinho.
+
+---
+
 ### 📈 Tela de Análise Pós-Sessão (`mapa.pyw`)
-Aplicação separada, **offline** — não conecta no jogo e não grava nada:
+Aplicação separada, **offline** — não conecta no jogo e só mexe no catálogo quando você importa, fixa ou apaga uma volta (ou quando chega uma da [pasta compartilhada](#-pasta-compartilhada-com-os-amigos)):
 
 ```bash
 python mapa.pyw
@@ -360,7 +388,7 @@ python mapa.pyw
   - **`CSV`:** exporta todos os canais e registros de amostragem da volta selecionada em planilha `.csv`.
   - **`📌 FIXAR`:** fixa com alfinete, blindando a volta contra a política de retenção e limpeza automática.
   - **`APAGAR`:** remove permanentemente as voltas selecionadas do índice e do disco. Pergunta antes, listando quais são.
-  - **`ATUALIZAR`:** recarrega a árvore de voltas a partir do sistema de arquivos.
+  - **`ATUALIZAR`:** relê do disco, inclusive as voltas que o dashboard gravou com esta tela aberta, e olha a pasta compartilhada.
 
 > Esta tela tinha um sistema de gravação só dela (`telemetry_sessions/`), com nomes de canal diferentes dos do dashboard — `x`/`z`/`throttle` em vez de `car_x`/`car_z`/`gas`. Na prática ela nunca conseguiria abrir uma volta gravada pelo app principal. Agora as duas leem o mesmo catálogo.
 
@@ -585,7 +613,7 @@ O **MoTeC i2 Pro** é o padrão definitivo da indústria para engenharia de dado
 
 ### 💾 Onde Ficam os Dados
 
-Tudo é gravado ao lado do app (ou do `.exe`, quando empacotado). Nada vai para AppData, nada vai para a nuvem, nada é enviado para lugar nenhum.
+Tudo é gravado ao lado do app (ou do `.exe`, quando empacotado). Nada vai para AppData e nada é enviado para lugar nenhum. A única exceção é a que você liga: as voltas que você publica na [pasta compartilhada](#-pasta-compartilhada-com-os-amigos).
 
 ```text
 telemetry_data/
@@ -602,6 +630,8 @@ telemetry_data/
             ├── 20260908-143512_L007.json.gz    uma volta, comprimida
             └── 20260908-143644_L008.json.gz    (~80 a 250 KB cada)
 
+telemetry_data/shared_laps.json      <- o que já veio da pasta compartilhada
+
 telemetry_data/logs/                 <- o que cada app disse e os erros, um arquivo
     ApexView.log, mapa.log, ...         por app, 1 MB cada e os 3 anteriores
 ```
@@ -612,6 +642,7 @@ telemetry_data/logs/                 <- o que cada app disse e os erros, um arqu
 | `corner_bests.json` | **Não** — é refeito das voltas mais rápidas do catálogo (~110 ms). |
 | `ideal_lap_ghost.json.gz` | **Não** — volta a ser montado conforme você fecha setores. |
 | `laps/*.json.gz` | **Sim.** Essa é a telemetria de verdade. |
+| `shared_laps.json` | **Não** — mas as voltas de amigos que você tinha apagado voltam. |
 | `logs/` | **Não** faz falta — só serve para descobrir o que deu errado. |
 
 Além disso, na raiz: `config.json` (preferências), `exportacoes/` (PNGs) e `track_maps/` (mapeamento das curvas — os manuais são versionados, os detectados terminam em `.auto.json`).
@@ -622,7 +653,7 @@ Além disso, na raiz: `config.json` (preferências), `exportacoes/` (PNGs) e `tr
 
 ### ⚙️ Preferências Persistentes (`config.json`)
 
-O arquivo nasce sozinho com os padrões, na raiz do app. Dá para editar à mão com o app fechado.
+O arquivo nasce sozinho com os padrões, na raiz do app. Dá para editar à mão com o app fechado. Dashboard, análise e ajuste de voz usam o mesmo arquivo e podem ficar abertos juntos: cada um grava só o que mudou nele.
 
 | Chave | Padrão | O que faz |
 |---|---|---|
@@ -639,6 +670,13 @@ O arquivo nasce sozinho com os padrões, na raiz do app. Dá para editar à mão
 | `corner_label_style` | `"numero"` | Como as curvas são chamadas nos recados: `numero` (`"Curva 7"`) ou `nome` (`"Ferradura"`, quando a pista tem mapeamento manual). |
 | `engineer_mode` | `"lap"` | Modo do engenheiro: `lap` (fim de volta), `live` (ao vivo) ou `manual` (só no botão). |
 | `auto_export_on_best_lap` | `true` | Salva um PNG da tela a cada novo Personal Best. |
+| `shared_laps_dir` | `""` | Pasta compartilhada de onde vêm as voltas dos amigos. Vazia = desligada. |
+| `driver_name` | `""` | Seu nome nas voltas `.apex` que você exporta ou publica. Vazio = sem nome, e sem publicar. |
+| `shared_publish_best` | `false` | Publica o seu recorde na pasta compartilhada quando ele cai. |
+| `overlay_enabled` | `false` | Overlay sobre o jogo ligado. |
+| `overlay_locked` | `false` | Overlay travado: o clique passa para o jogo e ele some fora da pista. |
+| `overlay_geometry` | `[]` | `[x, y, largura, altura]` do overlay. Vazio = posição original. |
+| `overlay_ahead_s` | `4.0` | Quantos segundos da referência o overlay mostra à frente do carro. |
 | `mock_mode` | `false` | Liga o simulador interno. `--mock` e `APEXVIEW_MOCK` ganham desta chave. |
 | `graph_redraw_every_n_frames` | `5` | A engine emite a 60 Hz; as curvas são redesenhadas 1 a cada N quadros (5 ≈ 12 fps de gráfico). Suba se a interface engasgar. |
 | `retention.enabled` | `true` | `false` desliga a limpeza automática: nada é apagado, nunca. |
@@ -676,6 +714,7 @@ AssettoCorsa-Telemetry/
 │   ├── voice_mix.py        # Mesa de som: volume por assunto do engenheiro
 │   ├── session_manager.py  # Gerenciamento de voltas, setores, ghosts e consumo
 │   ├── lap_library.py      # Catálogo de voltas: índice leve, compressão, retenção
+│   ├── shared_laps.py      # Pasta compartilhada: importar e publicar voltas .apex
 │   ├── config.py           # Preferências do usuário (config.json)
 │   ├── logging_setup.py    # Log em arquivo e rede de segurança dos quatro apps
 │   └── paths.py            # Resolução de diretórios (script e .exe)
@@ -688,6 +727,8 @@ AssettoCorsa-Telemetry/
 │   ├── main_window.py      # Janela principal (pilha de gráficos, métricas e histórico)
 │   ├── telemetry_studio.py # Estúdio ponto a ponto (ApexView_POS.pyw)
 │   ├── lap_report_dialog.py # Janela do relatório de desempenho
+│   ├── overlay.py          # Mini-overlay sobre o jogo: delta e pedais da referência
+│   ├── shared_laps.py      # Pasta compartilhada na tela: sincronização e diálogo
 │   ├── sidebar_panel.py    # Coluna lateral esquerda (marcha, pedais, mapa, pneus)
 │   └── components.py       # Widgets modulares (Cards, CustomPlot, AssistLED, etc.)
 ├── tests/                  # Cada arquivo roda sozinho e imprime o placar
@@ -713,9 +754,11 @@ AssettoCorsa-Telemetry/
 │   ├── test_main2_smoke.py            # Fumaça do estúdio (ApexView_POS.pyw)
 │   ├── test_mapa_smoke.py             # Fumaça da análise pós-sessão
 │   ├── test_motec_exporter.py         # Testes de exportação MoTeC binária (.ld) e marcas (.ldx)
+│   ├── test_overlay.py                # Overlay: a conta, a janela, o dashboard; fontes
 │   ├── test_race_engineer.py          # Regras do engenheiro de pista
 │   ├── test_sector_analysis.py        # Limites e tempos de setores e mini-setores
 │   ├── test_session_manager.py        # Persistência, ghosts, volta suja, troca de sessão
+│   ├── test_shared_laps.py            # Pasta compartilhada e volta importada
 │   ├── test_studio.py                 # Regressões do estúdio e das telas pós-sessão
 │   ├── test_ui_performance.py         # O caminho de 60 Hz não refaz trabalho à toa
 │   ├── test_ui_smoke.py               # Fumaça da interface gráfica
@@ -799,6 +842,7 @@ roadmap no fim deste arquivo.
 | **AO VIVO / ANÁLISE** | Indica e alterna entre acompanhar o carro e congelar para analisar. |
 | **Barra de posição** (rodapé) | Arrastando, vira um scrubber: percorre a volta exibida com o cursor sincronizado nos quatro gráficos e no mapa. |
 | **CURVAS** | Sombreia os limites de cada curva nos gráficos, numerados no de velocidade. |
+| **OVERLAY** | Liga e desliga a janelinha sobre o jogo. Botão direito: travar, destravar e voltar à posição original. |
 | **EXPORTAR PNG** (ou **PNG**, em janela estreita) | Salva a tela de análise em `exportacoes/`. O próprio botão diz se salvou, e a dica dele mostra onde. |
 | **TELEMETRIA (PÓS)** (ou **PÓS**) | Abre a estação ponto a ponto com as voltas já gravadas. |
 | **Divisórias dos gráficos** | Arraste para dar mais altura a um deles; a proporção se mantém ao redimensionar a janela. |
@@ -815,7 +859,9 @@ roadmap no fim deste arquivo.
 | **CSV** | Exporta todos os pontos e canais da volta selecionada em formato de planilha `.csv`. |
 | **📌 FIXAR** | Protege a volta selecionada contra a política de retenção e limpeza automática. |
 | **APAGAR** | Remove as voltas selecionadas do catálogo e do disco, depois de confirmar. |
-| **ATUALIZAR** | Recarrega e sincroniza a árvore de pistas, carros e sessões diretamente do disco. |
+| **📂 PASTA COMPARTILHADA** | Escolhe a pasta das voltas dos amigos, o seu nome e se o recorde é publicado. |
+| **ATUALIZAR** | Relê o catálogo do disco e olha a pasta compartilhada. |
+| **Botão direito na volta** | Todas as ações acima e *Publicar na Pasta Compartilhada*. |
 | **Ctrl + Clique** | Seleciona até 4 voltas para sobreposição gráfica simultânea com curvas de delta. |
 | **Distância / Tempo** | Alterna o eixo horizontal entre metros percorridos e tempo decorrido. |
 
@@ -875,6 +921,8 @@ python tests/test_advanced_features.py    # .apex, trail braking, ideal teórica
 python tests/test_engine_rate.py
 python tests/test_config.py
 python tests/test_logging_setup.py        # log em arquivo e crash guard
+python tests/test_overlay.py              # overlay sobre o jogo, e números monoespaçados
+python tests/test_shared_laps.py          # pasta compartilhada e volta importada
 python tests/test_ajustar_voz.py
 python tests/test_voice_mix.py
 python tests/test_voice_queue.py
@@ -919,6 +967,8 @@ O piloto sintético é parametrizável ([tests/weekend_sim.py](tests/weekend_sim
 | **As curvas estão numeradas errado** | O mapa automático não conhece os nomes. Renomeie `track_maps/<pista>.auto.json` para `<pista>.json`, edite os limites e nomes (veja [track_maps/README.md](track_maps/README.md)) — o manual sempre vence. |
 | **O coach não fala nada** | Ele precisa: modo **Ao vivo** no painel, um mapa de curvas, e ter medido a curva o bastante para opinar (2 voltas sem histórico, 1 com). E ele cala de propósito no box, em replay, com o jogo pausado e entre a freada e a saída da curva. |
 | **O coach comenta a volta errada** | Volta de box e volta com corte de pista são ignoradas de propósito. Se ele estiver falando de uma curva que não existe mais, apague `corner_bests.json` — provavelmente o mapa mudou. |
+| **O overlay não aparece sobre o jogo** | O jogo está em tela cheia exclusiva: ponha em janela ou janela sem borda. Travado, ele só aparece com o carro na pista (botão direito no **OVERLAY** para destravar). |
+| **As voltas dos amigos não chegam** | A pasta está mesmo sincronizada neste computador? O dashboard só olha com o carro fora da pista. Volta que você já apagou não volta. |
 | **A interface engasga** | Suba `graph_redraw_every_n_frames` no `config.json` (5 → 10 dá ~6 fps de gráfico, e os números continuam a 60 Hz). |
 | **Uma volta boa desapareceu** | A retenção guarda as 30 mais rápidas e as 200 mais recentes. Para blindar uma volta, fixe com o alfinete (📌) na tela de análise pós-sessão, ou ponha `"retention": {"enabled": false}` no `config.json`. |
 | **Aparece `Unknown Track / Unknown Car`** | Nos primeiros quadros o bloco estático do AC ainda não foi lido. O app **descarta** voltas dessa janela de propósito, para não criar pasta lixo nem misturar carros. Passa em um segundo. |
@@ -939,9 +989,14 @@ O piloto sintético é parametrizável ([tests/weekend_sim.py](tests/weekend_sim
 - [x] ~~**Separação por sessão dentro do fim de semana**~~ — feito, com detecção automática.
 - [x] ~~**Aprendizado do coach que persiste entre sessões**~~ — feito ([core/corner_bests.py](core/corner_bests.py)).
 - [x] ~~**Volta ideal por trecho.**~~ Soma a melhor passagem de cada curva e desconta do Personal Best — card no topo da tela e o engenheiro fala o teto ("Somando suas melhores passagens de curva, seu teto atual nesta pista é...") ([core/corner_bests.py](core/corner_bests.py), [`announce_theoretical_ceiling`](core/race_engineer.py)).
-- [x] ~~**Importar uma volta de referência de fora.**~~ Pacote `.apex` portátil — exporta a telemetria comprimida com os metadados, importa e cai fixada no catálogo local; passa a valer como qualquer outra volta no seletor de referência ([`export_lap_file` / `import_lap_file`](core/lap_library.py)).
+- [x] ~~**Importar uma volta de referência de fora.**~~ Pacote `.apex` portátil — exporta a telemetria comprimida com os metadados, importa e cai fixada no catálogo local; vale como qualquer outra volta no seletor de referência, mas não conta como Personal Best seu ([`export_lap_file` / `import_lap_file`](core/lap_library.py)).
 - [x] ~~**Estratégia de pit stop.**~~ Regressão sobre desgaste de pneu e consumo projeta o cliff, a autonomia de combustível e a janela de box recomendada — aba própria na tela pós-sessão ([core/stint_analysis.py](core/stint_analysis.py)).
 - [x] ~~**Degradação de pneu ao longo do stint.**~~ Mesmo módulo: regressão linear do tempo de volta aponta quantos segundos por volta o ritmo está caindo, com o R² do ajuste — só quando a telemetria realmente tem o canal, nunca estimado ([core/stint_analysis.py](core/stint_analysis.py)).
+- [x] ~~**Voltas dos amigos sem importar uma a uma.**~~ Pasta compartilhada ([core/shared_laps.py](core/shared_laps.py)).
+
+**No overlay:**
+
+- [ ] **A versão definitiva do overlay** — a de hoje mostra delta e pedais. Falta decidir o que mais vale a pena ver guiando.
 
 **No coach — as ideias que ficaram na mesa:**
 

@@ -722,6 +722,7 @@ class GhostSelectorCard(QWidget):
         layout.setSpacing(6)
 
         lbl_title = QLabel("REFERÊNCIA")
+        self.lbl_title = lbl_title
         lbl_title.setFont(T.f_title(8))
         lbl_title.setStyleSheet(f"color: {T.TXT_TITLE}; background: transparent;")
 
@@ -888,6 +889,7 @@ class LapSelectorCard(QWidget):
         layout.setSpacing(4)
 
         lbl_title = QLabel("VOLTA")
+        self.lbl_title = lbl_title
         lbl_title.setFont(T.f_title(8))
         lbl_title.setStyleSheet(f"color: {T.TXT_TITLE}; background: transparent;")
 
@@ -1436,6 +1438,9 @@ class GForceCard(BaseCard):
                          (self.row_peak, self.lbl_peak_v)):
             lbl.setMinimumWidth(45)
             lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            # Aqui a unidade é sempre "g": a coluna padrão, larga o bastante
+            # para "km/h", tirava do valor o espaço do "0.0/1.0"
+            row.lbl_unit.setFixedWidth(14)
         
         self.body.addWidget(self.row_lat)
         self.body.addWidget(self.row_lon)

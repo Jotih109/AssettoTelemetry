@@ -5,7 +5,7 @@ import traceback
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QSizePolicy, QSplitter, QSlider, QScrollArea,
-    QTabWidget,
+    QTabWidget, QMenu,
 )
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont, QColor
@@ -34,6 +34,8 @@ from core.voice import (
 from core.logging_setup import log_hint
 from core.paths import get_app_dir
 from core.config import get_config
+from ui.overlay import OverlayFrame, OverlayWindow, PedalTrace
+from ui.shared_laps import SharedLapsSync, describe
 
 #: Severidade do recado -> prioridade na fila de voz. Crítico fura a fila e
 #: corta a fala em andamento; INFO é o primeiro a ser descartado se a fila encher.
@@ -82,7 +84,7 @@ class DashboardMainWindow(QMainWindow):
         self.setGeometry(50, 50, 1400, 850)
         self.setMinimumSize(1280, 720)
 
-        self.setStyleSheet(T.app_qss())
+        T.apply_app_style(self)
 
         # Preferências do usuário (config.json na raiz do app). Lidas antes de
         # montar a interface: a retenção de voltas e a referência padrão
@@ -110,6 +112,11 @@ class DashboardMainWindow(QMainWindow):
         self._last_state = None
         self._was_connected = False
         self._studio_win = None
+
+        # --- Overlay sobre o jogo (criado só quando ligado) ---
+        self.overlay = None
+        self._overlay_trace = PedalTrace()
+        self._overlay_odd_frame = False
 
         # --- Análise Curva a Curva ---
         self._corner_map = None          # core.corner_analysis.CornerMap
@@ -184,6 +191,17 @@ class DashboardMainWindow(QMainWindow):
         self.ghost_selector.combo.blockSignals(False)
 
         self._restore_engineer_preferences()
+
+        # Pasta compartilhada com os amigos (desligada enquanto não se escolhe
+        # uma, no estúdio ou na análise pós-sessão)
+        self._pb_seen = None
+        self.shared_laps = SharedLapsSync(
+            self.session_manager.library, self.config,
+            idle=self._off_track, periodic=True, parent=self)
+        self.shared_laps.sig_imported.connect(self._on_shared_imported)
+        self.shared_laps.check_now()
+
+        self.btn_overlay.setChecked(bool(self.config.get("overlay_enabled")))
 
         # Conecta o sinal da Thread (Engine) para atualizar a UI
         self.engine.on_update.connect(self.on_telemetry_update)
@@ -308,6 +326,21 @@ class DashboardMainWindow(QMainWindow):
         graph_header_row.addWidget(self.lbl_ref_est_laps, alignment=Qt.AlignVCenter)
         graph_header_row.addSpacing(15)
         graph_header_row.addWidget(self.btn_corners, alignment=Qt.AlignVCenter)
+        graph_header_row.addSpacing(4)
+
+        # Janelinha sobre o jogo: clique liga e desliga, botão direito ajusta
+        self.btn_overlay = QPushButton("OVERLAY")
+        self.btn_overlay.setFont(T.f_title(8))
+        self.btn_overlay.setCursor(Qt.PointingHandCursor)
+        self.btn_overlay.setCheckable(True)
+        self.btn_overlay.setToolTip(
+            "Delta e pedais por cima do jogo (jogo em janela ou sem borda).\n"
+            "Clique: liga e desliga. Botão direito: travar, destravar e posição.")
+        self.btn_overlay.setStyleSheet(self.btn_corners.styleSheet())
+        self.btn_overlay.toggled.connect(self.on_overlay_toggled)
+        self.btn_overlay.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.btn_overlay.customContextMenuRequested.connect(self._on_overlay_menu)
+        graph_header_row.addWidget(self.btn_overlay, alignment=Qt.AlignVCenter)
         graph_header_row.addSpacing(4)
         graph_header_row.addWidget(self.btn_export, alignment=Qt.AlignVCenter)
 
@@ -573,7 +606,8 @@ class DashboardMainWindow(QMainWindow):
         MIN_W = {
             # 165 na sessão porque o título dela carrega o tipo:
             # "SESSÃO — PRACTICE" não cabia em 140 e virava "SESSÃO — PRACTIC"
-            "history": 360, "analise": 300, "weather": 140, "session": 165,
+            # 150 no clima: com 140, "Asfalto" perdia a última letra
+            "history": 360, "analise": 300, "weather": 150, "session": 165,
         }
 
         cards = (self.gforce_card, self.weather_card, self.session_card,
@@ -1566,6 +1600,68 @@ class DashboardMainWindow(QMainWindow):
                            EngineerPanel.MODE_LIVE: "live",
                            EngineerPanel.MODE_MANUAL: "manual"}
 
+    # -- Overlay sobre o jogo ------------------------------------------------
+
+    def on_overlay_toggled(self, checked: bool):
+        self.config.set("overlay_enabled", bool(checked))
+        if checked and self.overlay is None:
+            self.overlay = OverlayWindow(
+                self.config.get("overlay_geometry"),
+                locked=self.config.get("overlay_locked"),
+                ahead_s=self.config.get("overlay_ahead_s"))
+            self.overlay.sig_geometry.connect(
+                lambda g: self.config.set("overlay_geometry", g))
+            self.overlay.sig_locked.connect(self.set_overlay_locked)
+        if self.overlay is not None:
+            self.overlay.set_enabled(checked)
+
+    def set_overlay_locked(self, locked: bool):
+        self.config.set("overlay_locked", bool(locked))
+        if self.overlay is not None:
+            self.overlay.set_locked(locked)
+
+    def _on_overlay_menu(self, pos):
+        menu = QMenu(self)
+        travado = bool(self.config.get("overlay_locked"))
+        act_lock = menu.addAction(
+            "Destravar para mover e redimensionar" if travado
+            else "Travar (o clique passa para o jogo)")
+        act_reset = menu.addAction("Voltar à posição original")
+        act_reset.setEnabled(self.overlay is not None)
+        action = menu.exec_(self.btn_overlay.mapToGlobal(pos))
+        if action == act_lock:
+            self.set_overlay_locked(not travado)
+        elif action == act_reset:
+            self.overlay.reset_position()
+
+    def _update_overlay(self, state: TelemetryState):
+        """
+        Entrega o quadro ao overlay, a 30 Hz.
+
+        Fora da pista (box, pausa, replay, jogo fechado) ele só é avisado: quem
+        decide se some é ele, que destravado continua à vista para ser ajustado.
+        """
+        if self.overlay is None:
+            return
+        self.overlay.set_on_track(
+            state.is_connected and not (state.in_pit or state.in_pit_lane
+                                        or state.is_paused or state.is_replay))
+        self._overlay_odd_frame = not self._overlay_odd_frame
+        if not state.is_connected or not self.overlay.isVisible() or self._overlay_odd_frame:
+            return
+        ghost = self.reference_ghost()
+        meta = ghost.get("metadata", {})
+        ref_time = meta.get("lap_time_str") or ""
+        tem_referencia = self._parse_time_ms(ref_time) > 0
+        mine, theirs = self._overlay_trace.window(
+            ghost.get("telemetry", {}), self.session_manager.current_lap_data,
+            state.distance_traveled, self.overlay.ahead_s)
+        self.overlay.show_frame(OverlayFrame(
+            delta=state.delta_time if tem_referencia else None,
+            reference=(f"{meta.get('driver') or 'Ref'} {ref_time}"
+                       if tem_referencia else "sem referência"),
+            mine=mine, theirs=theirs))
+
     def on_engineer_voice_toggled(self, checked: bool):
         self.voice.enabled = checked
         if not checked:
@@ -1864,6 +1960,20 @@ class DashboardMainWindow(QMainWindow):
         """As curvas fantasma devem aparecer nos gráficos e no mapa?"""
         return self.ghost_selector.shows_ghost()
 
+    def _off_track(self) -> bool:
+        """Ninguém está guiando agora: dá para fazer trabalho pesado."""
+        s = self._last_state
+        return (not self._was_connected or s is None
+                or s.in_pit or s.is_paused or s.is_replay)
+
+    def _on_shared_imported(self, records):
+        """Chegou volta de amigo: se for desta pista e carro, entra no seletor."""
+        daqui = [r for r in records
+                 if (r.track, r.car) == self.session_manager.track_car]
+        if daqui:
+            self.refresh_reference_choices()
+            self.engineer_panel.add_separator(f"— Volta nova: {describe(daqui)} —")
+
     def refresh_reference_choices(self):
         """
         Refaz a lista do seletor com as voltas que existem agora.
@@ -1903,6 +2013,7 @@ class DashboardMainWindow(QMainWindow):
             if self._was_connected:
                 self._was_connected = False
                 self.sidebar_panel.update_panel(state)
+                self._update_overlay(state)
             return
         if not self._was_connected:
             self._was_connected = True
@@ -1918,6 +2029,7 @@ class DashboardMainWindow(QMainWindow):
         reference_ghost = self.reference_ghost()
         self.session_manager.process_state(state, reference_ghost=reference_ghost)
         self._update_sector_lines()
+        self._update_overlay(state)
         
         # Inject calculated fuel avg into state for sidebar to display
         state._fuel_avg = self.session_manager.avg_fuel_per_lap
@@ -2285,6 +2397,10 @@ class DashboardMainWindow(QMainWindow):
                 # muda ao ser zerada numa sessão nova, e aí não há balanço a dar.
                 if self.session_manager.laps_recorded != self._laps_recorded_seen:
                     self._laps_recorded_seen = self.session_manager.laps_recorded
+                    pb = self.session_manager.last_pb_record
+                    if pb is not self._pb_seen:
+                        self._pb_seen = pb
+                        self.shared_laps.queue_best(pb.track, pb.car, pb)
                     self._engineer_on_lap_completed(state)
             except Exception:
                 if not getattr(self, "_engineer_failed", False):
@@ -2471,6 +2587,9 @@ class DashboardMainWindow(QMainWindow):
     def closeEvent(self, event):
         print("Parando Thread de Telemetria...")
         self._export_feedback.stop()
+        self.shared_laps.close()
+        if self.overlay is not None:
+            self.overlay.close()        # sem moldura, ninguém mais a fecharia
         if self._studio_win is not None:
             self._studio_win.close()
         self.engine.stop()
@@ -2480,6 +2599,8 @@ class DashboardMainWindow(QMainWindow):
 
     #: Largura da janela a partir da qual a barra dos gráficos cabe inteira
     FULL_TOOLBAR_WIDTH = 1700
+    #: Abaixo desta, os títulos dos dois seletores também encolhem
+    TIGHT_TOOLBAR_WIDTH = 1500
 
     def _fit_toolbar(self):
         """
@@ -2487,13 +2608,17 @@ class DashboardMainWindow(QMainWindow):
 
         O Qt espremia tudo por igual, e os seletores mostravam só "Vo" e
         "Autom". Some a legenda e os dois botões ficam com o nome curto (o
-        completo está na dica de cada um).
+        completo está na dica de cada um). Mais estreita ainda, cedem os títulos
+        dos seletores: o que está ESCOLHIDO neles vale mais.
         """
         cabe = self.width() >= self.FULL_TOOLBAR_WIDTH
         self.lbl_graph_legend.setVisible(cabe)
         if not self._export_feedback.isActive():
             self.btn_export.setText("EXPORTAR PNG" if cabe else "PNG")
         self.btn_open_studio.setText("TELEMETRIA (PÓS)" if cabe else "PÓS")
+        folga = self.width() >= self.TIGHT_TOOLBAR_WIDTH
+        self.lap_selector.lbl_title.setVisible(folga)
+        self.ghost_selector.lbl_title.setText("REFERÊNCIA" if folga else "REF.")
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

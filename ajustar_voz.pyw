@@ -134,7 +134,7 @@ class AjusteVoz(QMainWindow):
         super().__init__()
         self.setWindowTitle("Ajuste da voz do engenheiro")
         self.resize(760, 720)
-        self.setStyleSheet(T.app_qss())
+        T.apply_app_style(self)
 
         self.config = get_config()
         self.mix = self.config.voice_mix()

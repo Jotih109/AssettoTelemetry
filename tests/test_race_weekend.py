@@ -45,6 +45,12 @@ from core.corner_bests import CornerBestStore, map_signature
 from core.race_engineer import RaceEngineer, CRITICAL
 from core.live_coach import LiveCoach, MODE_QUALIFY, MODE_RACE
 from core import corner_analysis as ca
+import core.config as _config
+
+# As preferências de quem roda o teste não entram aqui: elas podem apontar uma
+# pasta compartilhada de verdade, e as voltas de lá apareceriam nas listas.
+_config._shared = _config.AppConfig(
+    os.path.join(tempfile.gettempdir(), "apexview-sem-config", "config.json"))
 
 from tests.weekend_sim import (
     Session, LapPlan, rookie_style, TRACK_NAME, CAR_NAME, TRACK_LENGTH, CORNERS,

@@ -75,6 +75,25 @@ DEFAULTS: Dict[str, Any] = {
     # --- Exportação ---
     "auto_export_on_best_lap": True,
 
+    # --- Pasta compartilhada (core/shared_laps.py) ---
+    # Pasta sincronizada (Drive, OneDrive, rede) onde você e seus amigos deixam
+    # voltas `.apex`. Vazia = recurso desligado.
+    "shared_laps_dir": "",
+    # Nome com que suas voltas aparecem para os outros. Vazio = sem nome. Nunca
+    # é preenchido sozinho com o nome que está no jogo: quem decide é você.
+    "driver_name": "",
+    # Publicar sozinho o seu recorde nessa pasta quando ele cair.
+    "shared_publish_best": False,
+
+    # --- Overlay sobre o jogo (ui/overlay.py) ---
+    "overlay_enabled": False,
+    # Travado, o clique atravessa o overlay e vai para o jogo.
+    "overlay_locked": False,
+    # [x, y, largura, altura]; vazio = canto padrão
+    "overlay_geometry": [],
+    # Quantos segundos da referência mostrar à frente do carro.
+    "overlay_ahead_s": 4.0,
+
     # --- Provider ---
     # Sem o jogo aberto, `mock_mode` liga o simulador interno. Também dá para
     # forçar pela linha de comando (--mock) ou por variável de ambiente
@@ -105,6 +124,7 @@ REFERENCE_KINDS = ("auto", "none", "pb", "session", "ideal", "lap")
 #: preferência ruim, é uma divisão por zero esperando para acontecer.
 MINIMUMS: Dict[str, Any] = {
     "graph_redraw_every_n_frames": 1,
+    "overlay_ahead_s": 1.0,
 }
 
 #: Valores aceitos em `engineer_mode`.
@@ -125,27 +145,43 @@ class AppConfig:
     def __init__(self, path: str = None):
         self.path = path or os.path.join(get_base_dir(), CONFIG_FILENAME)
         self._data: Dict[str, Any] = {}
+        #: O que ESTE processo mudou desde a última leitura (ver `save`)
+        self._mudadas = set()
         self.load()
 
     # -- disco ---------------------------------------------------------------
 
     def load(self) -> None:
         """Lê o arquivo. Ausente ou ilegível: fica só com os padrões."""
-        self._data = {}
+        self._data = self._read()
+        self._mudadas.clear()
+
+    def _read(self) -> Dict[str, Any]:
+        """O que está no disco agora; vazio se não houver nada aproveitável."""
         if not os.path.exists(self.path):
-            return
+            return {}
         try:
             with open(self.path, 'r', encoding='utf-8') as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
-                self._data = loaded
-            else:
-                print(f"[Config] {CONFIG_FILENAME} não é um objeto JSON: usando padrões.")
+                return loaded
+            print(f"[Config] {CONFIG_FILENAME} não é um objeto JSON: usando padrões.")
         except (OSError, ValueError, UnicodeDecodeError) as e:
             print(f"[Config] {CONFIG_FILENAME} ilegível ({e}): usando padrões.")
+        return {}
 
     def save(self) -> bool:
-        """Grava de forma atômica. Falha aqui é avisada, não fatal."""
+        """
+        Grava de forma atômica. Falha aqui é avisada, não fatal.
+
+        Só as chaves mudadas AQUI passam por cima do que está no disco. O
+        dashboard, a análise e o ajuste de voz são programas separados com o
+        mesmo arquivo: gravando tudo o que tinha em memória, o dashboard aberto
+        desfazia o que o piloto acabara de escolher em outra janela.
+        """
+        no_disco = self._read()
+        self._data = {**self._data, **no_disco,
+                      **{k: self._data[k] for k in self._mudadas if k in self._data}}
         tmp_path = f"{self.path}.tmp"
         try:
             with open(tmp_path, 'w', encoding='utf-8') as f:
@@ -153,6 +189,7 @@ class AppConfig:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, self.path)
+            self._mudadas.clear()
             return True
         except OSError as e:
             print(f"[Config] Falha ao salvar {CONFIG_FILENAME}: {e}")
@@ -208,6 +245,7 @@ class AppConfig:
         if self._data.get(key, DEFAULTS.get(key)) == value and key in self._data:
             return False
         self._data[key] = copy.deepcopy(value)
+        self._mudadas.add(key)
         if save:
             self.save()
         return True

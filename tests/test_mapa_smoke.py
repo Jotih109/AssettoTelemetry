@@ -38,6 +38,12 @@ from PyQt5.QtCore import Qt
 from core.lap_library import LapLibrary, RetentionPolicy
 
 results = []
+import core.config as _config
+
+# As preferências de quem roda o teste não entram aqui: elas podem apontar uma
+# pasta compartilhada de verdade, e as voltas de lá apareceriam nas listas.
+_config._shared = _config.AppConfig(
+    os.path.join(tempfile.gettempdir(), "apexview-sem-config", "config.json"))
 
 
 def check(name, fn):

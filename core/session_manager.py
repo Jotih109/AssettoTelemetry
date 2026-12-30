@@ -314,6 +314,9 @@ class SessionManager:
         #: nova, e quem comparava com ele parava de receber voltas do Treino 2
         #: em diante, em silêncio.
         self.laps_recorded = 0
+        #: Último Personal Best batido nesta execução (LapRecord). Quem quiser
+        #: reagir a ele compara com o que viu antes.
+        self.last_pb_record = None
         #: Tipo da sessão em curso, como o jogo informa ("Practice", "Race"...)
         self.session_type = ""
         #: (pista, carro) já limpos, definidos ao identificar a sessão
@@ -1027,6 +1030,7 @@ class SessionManager:
             pb_ms = (parse_lap_time_ms(pb_str) or 9999999) if pb_str else 9999999
             if current_lap_ms < pb_ms:
                 self._best_time = state.best_time
+                self.last_pb_record = record
                 self.best_lap_ghost = {"metadata": dict(meta),
                                        "telemetry": telemetry}
                 self.ghosts_revision += 1

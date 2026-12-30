@@ -36,12 +36,14 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QFont
 import pyqtgraph as pg
 
+from core.config import get_config
 from core.lap_library import (LapLibrary, RetentionPolicy,
                               APEX_OPEN_FILTER, APEX_SAVE_FILTER,
                               suggest_apex_filename)
 from core.models import format_gear
 from ui import theme as T
 from ui.lap_report_dialog import LapReportDialog
+from ui.shared_laps import SharedLapsSync, describe
 
 #: Cores das voltas sobrepostas, na ordem de seleção. A primeira é a base:
 #: é contra ela que o delta das outras é medido.
@@ -82,10 +84,15 @@ class LapAnalysisWindow(QMainWindow):
 
         self.setWindowTitle("ApexView — Análise pós-sessão")
         self.resize(1400, 880)
-        self.setStyleSheet(T.app_qss())
+        T.apply_app_style(self)
+
+        self.config = get_config()
+        self.shared_laps = SharedLapsSync(library, self.config, parent=self)
+        self.shared_laps.sig_imported.connect(self._on_shared_imported)
 
         self._build_ui()
         self.reload_catalog()
+        self.shared_laps.check_now()
 
     # -- construção ----------------------------------------------------------
 
@@ -210,10 +217,19 @@ class LapAnalysisWindow(QMainWindow):
         """)
         layout.addWidget(btn_import)
 
+        btn_shared = QPushButton("📂 PASTA COMPARTILHADA")
+        btn_shared.setCursor(Qt.PointingHandCursor)
+        btn_shared.setToolTip("Escolhe a pasta de onde as voltas dos seus amigos "
+                              "chegam sozinhas, e se o seu recorde vai para lá")
+        btn_shared.clicked.connect(lambda: self.shared_laps.configure(self))
+        btn_shared.setStyleSheet(btn_import.styleSheet())
+        layout.addWidget(btn_shared)
+
         buttons = QHBoxLayout()
         buttons.setSpacing(4)
         for text, slot, tip in (
-            ("ATUALIZAR", self.reload_catalog, "Relê o catálogo do disco"),
+            ("ATUALIZAR", self.on_refresh_clicked,
+             "Relê o catálogo do disco e a pasta compartilhada"),
             ("📌 FIXAR", self.on_pin_clicked,
              "Protege a volta selecionada da limpeza automática"),
             ("RELATÓRIO", self.on_generate_report,
@@ -326,6 +342,32 @@ class LapAnalysisWindow(QMainWindow):
 
     # -- catálogo ------------------------------------------------------------
 
+    def on_refresh_clicked(self):
+        # O dashboard é outro programa: sem esquecer o índice em memória, as
+        # voltas gravadas com esta janela aberta nunca apareceriam aqui
+        self.library.refresh()
+        self._reload_keeping_selection()
+        self.shared_laps.check_now()
+
+    def _on_shared_imported(self, records):
+        """Voltas novas da pasta compartilhada."""
+        self._reload_keeping_selection()
+        self.lbl_status.setText(f"📂 {describe(records)}")
+
+    def _reload_keeping_selection(self):
+        """Remonta a árvore com as mesmas voltas marcadas: os gráficos são delas."""
+        marcadas = {(t, c, r.lap_id) for t, c, r in self._selected_records()}
+        self.reload_catalog()
+        self.tree.blockSignals(True)
+        pilha = [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        while pilha:
+            item = pilha.pop()
+            pilha.extend(item.child(i) for i in range(item.childCount()))
+            if item.data(0, Qt.UserRole) in marcadas:
+                item.setSelected(True)
+                item.parent().setExpanded(True)
+        self.tree.blockSignals(False)
+
     def reload_catalog(self):
         """Remonta a árvore Pista > Carro > Sessão > Volta."""
         self.tree.blockSignals(True)
@@ -354,7 +396,7 @@ class LapAnalysisWindow(QMainWindow):
                 top.addChild(node)
 
                 for rec in session["laps"]:
-                    leaf = QTreeWidgetItem([rec.label(with_date=False),
+                    leaf = QTreeWidgetItem([rec.label(with_date=False, with_time=False),
                                             rec.lap_time_str, rec.date_str])
                     # É por aqui que a seleção sabe qual volta é qual
                     leaf.setData(0, Qt.UserRole, (track, car, rec.lap_id))
@@ -435,7 +477,7 @@ class LapAnalysisWindow(QMainWindow):
             legend.append(
                 f'<span style="color:{color};">■</span> '
                 f'{track} / {car} — Volta {rec.lap_number} '
-                f'{rec.lap_time_str}{"" if rec.valid else " ⚠"}')
+                f'{rec.lap_time_str}{"" if rec.valid else " ⚠"}{rec.owner_tag}')
 
         aviso = self._aviso_de_mistura()
         if self._mesma_pista():
@@ -648,6 +690,7 @@ class LapAnalysisWindow(QMainWindow):
         act_studio = menu.addAction("⚡ Abrir no Estúdio Pro (ApexView_POS.pyw)")
         act_report = menu.addAction("📊 Gerar Relatório de Desempenho")
         act_export_apex = menu.addAction("📦 Exportar Pacote de Volta (.apex)")
+        act_publish = menu.addAction("📂 Publicar na Pasta Compartilhada")
         act_motec = menu.addAction("Exportar MoTeC (.ld)")
         act_csv = menu.addAction("Exportar CSV")
         menu.addSeparator()
@@ -661,6 +704,9 @@ class LapAnalysisWindow(QMainWindow):
             self.on_generate_report()
         elif action == act_export_apex:
             self.on_export_apex()
+        elif action == act_publish:
+            self.lbl_status.setText(
+                self.shared_laps.publish_now(self._selected_records(), self))
         elif action == act_motec:
             self.on_export_motec()
         elif action == act_csv:
@@ -693,7 +739,8 @@ class LapAnalysisWindow(QMainWindow):
             suggest_apex_filename(track, car, rec), APEX_SAVE_FILTER)
         if not path:
             return
-        if self.library.export_lap_file(track, car, rec, path):
+        if self.library.export_lap_file(track, car, rec, path,
+                                        driver=self.config.get("driver_name")):
             self.lbl_status.setText(f"Pacote .apex exportado para: {os.path.basename(path)}")
         else:
             self.lbl_status.setText("Erro ao exportar pacote .apex.")
@@ -717,6 +764,7 @@ class LapAnalysisWindow(QMainWindow):
         # (e o replay) vivos depois de a janela principal sumir.
         if self._studio_win is not None:
             self._studio_win.close()
+        self.shared_laps.close()
         super().closeEvent(event)
 
     def _on_main_tab_changed(self, index: int):
@@ -831,13 +879,16 @@ class LapAnalysisWindow(QMainWindow):
             if not all_recs:
                 self.lbl_strat_summary.setText("Nenhuma volta disponível no catálogo para calcular o stint.")
                 return
-            rec = all_recs[0]
+            # A sessão mais recente do PILOTO; só há voltas de outros, vale delas
+            rec = max(all_recs, key=lambda r: (not r.imported, r.timestamp))
             track, car = rec.track, rec.car
             session_laps = [r for r in all_recs if r.track == track and r.car == car and r.session_id == rec.session_id]
             avisos_ui.append(f"Nenhuma volta marcada: mostrando a sessão mais recente ({track} · {car}).")
         else:
             track, car, rec = marcadas[0]
-            all_combo = self.library.records(track, car)
+            # Voltas do piloto e de amigos nunca formam o mesmo stint
+            all_combo = [r for r in self.library.records(track, car)
+                         if (r.imported, r.driver) == (rec.imported, rec.driver)]
             session_laps = [r for r in all_combo if r.session_id == rec.session_id]
             lap_id = rec.lap_id
             if len(session_laps) < 2:

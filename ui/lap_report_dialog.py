@@ -158,7 +158,8 @@ class LapReportDialog(QDialog):
         for r in valid_recs:
             if best and r.lap_id == best.lap_id:
                 continue
-            self.combo_ref.addItem(f"Volta {r.lap_number} ({r.lap_time_str}) - {r.date_str}", r)
+            self.combo_ref.addItem(
+                f"Volta {r.lap_number} ({r.lap_time_str}) - {r.date_str}{r.owner_tag}", r)
 
         # 3. Sem referência
         self.combo_ref.addItem("Sem Referência (Análise Solo)", None)

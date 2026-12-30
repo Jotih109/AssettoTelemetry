@@ -15,6 +15,9 @@ jobs:
     # nativo aqui, sem precisar instalar libEGL/libxkbcommon/libxcb via apt
     # só para o Qt abrir em modo offscreen — que é mais frágil de manter.
     runs-on: windows-latest
+    # A suíte leva menos de um minuto; sem teto, um teste travado seguraria o
+    # runner pelas 6 horas padrão do GitHub.
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +25,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           # A mesma versão usada no desenvolvimento. O README promete
-          # Python 3.8+, mas isso não é verificado aqui — testar contra
+          # Python 3.10+, mas isso não é verificado aqui — testar contra
           # múltiplas versões é um passo à parte, não coberto ainda.
           python-version: "3.13"
           cache: "pip"
@@ -31,8 +34,11 @@ jobs:
       - name: Instala dependências
         run: pip install -r requirements.txt
 
+      # `compileall ... *.pyw` não checava nada: o PowerShell não expande o
+      # curinga, e o compileall ignora arquivo que não termina em .py. O
+      # run_tests.py percorre os .py e os .pyw com py_compile(doraise=True).
       - name: Checagem de sintaxe (falha rápido, antes da suíte)
-        run: python -m compileall -q core ui providers tests *.pyw run_tests.py
+        run: python run_tests.py --sintaxe
 
       - name: Suíte de testes
         run: python run_tests.py

@@ -149,6 +149,21 @@ try:
           str(vazio))
     check("...mas o arquivo continua lá para o mapa certo",
           store.load(TRACK, CAR, SIG)[0] != {})
+    # Renomear o `.auto.json` para `.json` não tira curva nenhuma do lugar
+    check("promover o mapa de automático a manual preserva os recordes",
+          store.load(TRACK, CAR, map_signature(CORNERS, "auto"))[0].keys()
+          == store.load(TRACK, CAR, SIG)[0].keys() != set())
+
+    # --- 3b. Gravação que começa no meio da curva não vira recorde ---------
+    inteira = telemetry(corner_times={1: 5.0, 2: 8.0})
+    meio = (CORNERS[1].start_m(LENGTH) + CORNERS[1].end_m(LENGTH)) / 2.0
+    corte = next(i for i, d in enumerate(inteira["distance"]) if d >= meio)
+    pedaco = {k: v[corte:] for k, v in inteira.items()}
+    parciais = {}
+    CornerBestStore.absorb_lap(parciais, pedaco, CORNERS, LENGTH)
+    check("meia passagem não vira a melhor passagem da curva",
+          CORNERS[1].index not in parciais,
+          str({k: b.section_s for k, b in parciais.items()}))
 
     # --- 4. Bootstrap a partir do catálogo ---------------------------------
     boot_dir = os.path.join(work, "boot")

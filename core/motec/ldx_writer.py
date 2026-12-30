@@ -66,7 +66,9 @@ class MotecLDXWriter:
         if sector_times_s and len(sector_times_s) > 1:
             sec_group = doc.createElement("MarkerGroup")
             sec_group.setAttribute("Name", "Sectors")
-            sec_group.setAttribute("Index", str(len(sector_times_s) - 1))
+            # Índice do GRUPO dentro do MarkerBlock (Beacons é o 0), não a
+            # quantidade de setores
+            sec_group.setAttribute("Index", "1")
             markerblock.appendChild(sec_group)
 
             accum_time = 0.0
@@ -90,9 +92,9 @@ class MotecLDXWriter:
         details.appendChild(totallaps)
 
         if lap_time_s > 0:
-            minutes = int(lap_time_s // 60)
-            seconds = lap_time_s - (minutes * 60)
-            formatted_time = f"{minutes:02d}:{seconds:06.3f}"
+            # Arredonda ANTES de separar os minutos: 119,9996 s saía "01:60.000"
+            minutes, ms = divmod(int(round(lap_time_s * 1000)), 60_000)
+            formatted_time = f"{minutes:02d}:{ms / 1000:06.3f}"
 
             ft = doc.createElement("String")
             ft.setAttribute("Id", "Fastest Time")

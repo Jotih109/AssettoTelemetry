@@ -80,6 +80,10 @@ DEFAULT_PITCH = -5
 
 #: Quantos WAV sintetizados ficam guardados antes da faxina.
 CACHE_MAX_FILES = 300
+#: De quantas em quantas frases novas a faxina passa. Só na inicialização não
+#: basta: quase toda frase tem um número, então quase toda frase é um arquivo
+#: novo, e uma sessão longa enchia o disco até o app ser reaberto.
+CACHE_PRUNE_EVERY = 50
 
 #: Categoria das vozes OneCore (Windows 10/11) — vozes de alta qualidade.
 ONECORE_CATEGORY = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices"
@@ -106,7 +110,8 @@ KOKORO_MODELS = (
 )
 #: Voz e idioma do Kokoro. `pm_alex` é a voz MASCULINA pt-BR do pacote v1.0
 #: (as femininas são `pf_dora`; `pm_santa` é o outro timbre masculino).
-KOKORO_VOICE = os.environ.get("APEXVIEW_KOKORO_VOICE", "pm_alex")
+KOKORO_DEFAULT_VOICE = "pm_alex"
+KOKORO_VOICE = os.environ.get("APEXVIEW_KOKORO_VOICE", KOKORO_DEFAULT_VOICE)
 KOKORO_LANG = os.environ.get("APEXVIEW_KOKORO_LANG", "pt-br")
 #: 1.0 = ritmo natural do modelo. Acelerar uma voz neural desfaz justamente
 #: a prosódia que a torna menos robótica.
@@ -157,6 +162,12 @@ class _SpeechQueue:
     Só a thread de fala consome; qualquer thread pode enfileirar. `peek_priority`
     existe para a preempção: quem está falando consulta se chegou algo mais
     urgente e corta a frase no meio.
+
+    `idle` fica ligado quando não há nada na fila NEM nada sendo falado — quem
+    consome só volta a chamar `get()` depois de terminar a frase. Ele muda
+    junto com a fila, sob o mesmo lock: mexido por fora, um recado podia
+    entrar entre "a fila está vazia" e "então está ocioso", e a fila se dizia
+    ociosa com uma frase esperando.
     """
 
     def __init__(self, maxsize: int = MAX_QUEUE):
@@ -165,12 +176,15 @@ class _SpeechQueue:
         self._cond = threading.Condition()
         self._closed = False
         self._seq = 0
+        self.idle = threading.Event()
+        self.idle.set()
 
     def put(self, text: str, priority: int, now: float, ttl: float = None,
             volume: int = None):
         with self._cond:
             if self._closed:
                 return
+            self.idle.clear()
             for u in self._items:
                 if u.text != text:
                     continue
@@ -217,9 +231,12 @@ class _SpeechQueue:
         """Bloqueia até haver frase. Devolve None quando a fila é encerrada."""
         with self._cond:
             while not self._items and not self._closed:
+                self.idle.set()
                 self._cond.wait()
             if not self._items:
+                self.idle.set()
                 return None
+            self.idle.clear()
             return self._items.pop(0)
 
     def peek_priority(self) -> Optional[int]:
@@ -300,6 +317,7 @@ class AudioCacheManager:
         self.cache_dir = cache_dir or get_app_dir(
             os.path.join("telemetry_data", "audio_cache"))
         self.namespace = namespace
+        self._since_prune = 0
         os.makedirs(self.cache_dir, exist_ok=True)
 
     def _get_filename(self, text: str) -> str:
@@ -319,6 +337,10 @@ class AudioCacheManager:
             with open(tmp, "wb") as f:
                 f.write(wav_bytes)
             os.replace(tmp, path)
+            self._since_prune += 1
+            if self._since_prune >= CACHE_PRUNE_EVERY:
+                self._since_prune = 0
+                self.prune()
             return path
         except OSError as e:
             print(f"[AudioCache] Erro ao salvar cache de áudio: {e}")
@@ -367,10 +389,17 @@ class KokoroBackend:
     name = "Kokoro"
 
     def __init__(self, voice: str = KOKORO_VOICE, lang: str = KOKORO_LANG,
-                 speed: float = KOKORO_SPEED):
+                 speed: float = KOKORO_SPEED, volume: int = 100,
+                 preferred_voice: str = "", prefer_male: bool = True):
         self.voice = voice
         self.lang = lang
         self.speed = speed
+        #: Volume de quem não pediu volume nenhum. Os ajustes de voz valem para
+        #: os dois sintetizadores: sem isto, instalar a voz neural apagava em
+        #: silêncio o volume e a voz que o piloto tinha escolhido.
+        self.volume = volume
+        self.preferred_voice = preferred_voice
+        self.prefer_male = prefer_male
         self.available = False
         self.description = ""
         self._engine = None
@@ -419,22 +448,35 @@ class KokoroBackend:
 
     def _resolve_voice(self) -> str:
         """
-        Se a voz pedida não existir no modelo, usa outra em português.
+        A voz que o piloto escolheu, se o modelo a tiver; senão a padrão; senão
+        outra em português.
 
-        Entre as em português, prefere a masculina: no Kokoro o prefixo é
-        `pm_` para masculina e `pf_` para feminina. Sem essa preferência, um
-        modelo sem a `pm_alex` cairia na feminina e desfaria a escolha de voz.
+        `preferred_voice` é um pedaço de nome, como no SAPI. O mesmo campo do
+        config serve aos dois, então ele pode trazer uma voz do Windows que
+        aqui não existe: nesse caso vale o gênero pedido. No Kokoro o prefixo
+        `pm_` é masculina e `pf_` é feminina.
         """
         try:
             vozes = list(self._engine.get_voices())
         except Exception:
             return self.voice
-        if not vozes or self.voice in vozes:
+        if not vozes:
             return self.voice
         # No Kokoro o prefixo "p" identifica as vozes em português.
         pt = [v for v in vozes if v.startswith("p")]
-        masculinas = [v for v in pt if v.startswith("pm")]
-        escolhida = (masculinas or pt or vozes)[0]
+        alvo = (self.preferred_voice or "").strip().lower()
+        if alvo:
+            for v in pt + vozes:
+                if alvo in v.lower():
+                    return v
+        existe = self.voice in vozes
+        if existe and (self.prefer_male or self.voice != KOKORO_DEFAULT_VOICE):
+            return self.voice               # a padrão, ou a da variável de ambiente
+        genero = "pm" if self.prefer_male else "pf"
+        do_genero = [v for v in pt if v.startswith(genero)]
+        if existe:
+            return do_genero[0] if do_genero else self.voice
+        escolhida = (do_genero or pt or vozes)[0]
         print(f"[Voice/Kokoro] Voz '{self.voice}' não existe no modelo; "
               f"usando '{escolhida}'")
         return escolhida
@@ -473,12 +515,18 @@ class KokoroBackend:
             # O volume entra na CHAVE do cache: o mesmo texto em dois volumes
             # são dois áudios diferentes, e tocar o do volume errado desfaria
             # a mesa de som em silêncio.
-            chave = text if volume is None else f"{text}\x00v{int(volume)}"
+            volume = self.volume if volume is None else int(volume)
+            chave = f"{text}\x00v{volume}"
             path = self._cache.get_cached_path(chave)
             if path is None:
                 path = self._cache.save_wav(chave, self._synth(text, volume))
             if not path:
                 return False
+            if should_stop():
+                # Sintetizar leva décimos de segundo, e nesse meio-tempo chegou
+                # um recado crítico ou a voz foi desligada. Não é falha: é
+                # frase cortada, e o SAPI não deve assumi-la.
+                return True
             return _play_wav(path, should_stop)
         except Exception as e:
             # Falhou no meio da sessão: sai de cena para o SAPI assumir.
@@ -535,7 +583,10 @@ class SapiBackend:
             self._com = pythoncom
             self._voice = win32com.client.Dispatch("SAPI.SpVoice")
             self._voice.Rate = self.rate        # -10 (lento) a +10 (rápido)
-            self._voice.Volume = max(0, min(100, self.volume))
+            # Sempre cheio. O volume de cada frase vai na marcação dela, e o
+            # Windows MULTIPLICA os dois: com o volume geral também aqui, 50%
+            # virava 25% — e um canal baixo sumia de vez.
+            self._voice.Volume = 100
             token = self._best_token(win32com, self._voice)
             if token is not None:
                 try:
@@ -617,12 +668,15 @@ class SapiBackend:
 
         Devolve o texto cru e as flags sem XML quando não há ajuste nenhum:
         assim o caminho comum não depende do parser XML do SAPI.
+
+        Sem `volume` vale o volume geral da voz.
         """
+        volume = max(0, min(100, int(self.volume if volume is None else volume)))
         marcas = ""
         if self.pitch:
             marcas += f'<pitch absmiddle="{max(-10, min(10, int(self.pitch)))}"/>'
-        if volume is not None:
-            marcas += f'<volume level="{max(0, min(100, int(volume)))}"/>'
+        if volume < 100:
+            marcas += f'<volume level="{volume}"/>'
         if not marcas:
             return text, self._ASYNC
         return marcas + self._escape_xml(text), self._ASYNC | self._IS_XML
@@ -644,7 +698,11 @@ class SapiBackend:
         except Exception as e:
             print(f"[Voice/SAPI] Falha ao falar ({type(e).__name__}: {e})")
             try:                                # última tentativa, síncrona
+                # Sem marcação, o volume só pode vir da própria voz
+                self._voice.Volume = max(0, min(100, int(
+                    self.volume if volume is None else volume)))
                 self._voice.Speak(text)
+                self._voice.Volume = 100
                 return True
             except Exception:
                 self.available = False
@@ -682,12 +740,6 @@ class VoiceEngine:
         self._queue = _SpeechQueue()
         self._ready = threading.Event()
         self._stopping = threading.Event()
-        #: Ligado quando não há nada na fila NEM nada sendo falado. É o que
-        #: permite a alguém esperar a fala acabar — a ferramenta de ajuste de
-        #: voz precisa disso para medir quanto tempo um recado realmente leva,
-        #: que é a pergunta que decide se a frase está longa demais.
-        self._idle = threading.Event()
-        self._idle.set()
         self._backends: List[object] = []
         self._thread = threading.Thread(target=self._run, name="VoiceEngine",
                                         daemon=True)
@@ -710,7 +762,6 @@ class VoiceEngine:
         text = (text or "").strip()
         if not text or not self.enabled or self._stopping.is_set():
             return
-        self._idle.clear()
         self._queue.put(text, priority, time.monotonic(), ttl, volume)
 
     def clear(self):
@@ -725,8 +776,11 @@ class VoiceEngine:
         fala acabou é uma interface, e bloquear a interface até a frase
         terminar é justamente o que não se pode fazer. Quem pergunta aqui é um
         timer, que continua desenhando entre uma checagem e outra.
+
+        É o que a ferramenta de ajuste de voz usa para medir quanto um recado
+        realmente leva — a pergunta que decide se a frase está longa demais.
         """
-        return self._idle.is_set()
+        return self._queue.idle.is_set()
 
     def wait_ready(self, timeout: float = 5.0) -> bool:
         """
@@ -798,7 +852,9 @@ class VoiceEngine:
         """Backends na ordem de preferência, já filtrados pela opção escolhida."""
         candidatos = []
         if self.backend_option in ("auto", "kokoro"):
-            candidatos.append(KokoroBackend())
+            candidatos.append(KokoroBackend(
+                volume=self.volume, preferred_voice=self.preferred_voice,
+                prefer_male=self.prefer_male))
         if self.backend_option in ("auto", "sapi"):
             candidatos.append(SapiBackend(
                 rate=self.rate, volume=self.volume, pitch=self.pitch,
@@ -846,23 +902,16 @@ class VoiceEngine:
 
         try:
             while not self._stopping.is_set():
-                if self._queue.peek_priority() is None:
-                    self._idle.set()
                 fala = self._queue.get()
                 if fala is None:
                     break
-                self._idle.clear()
-                try:
-                    if not self.enabled or not self.available:
-                        continue
-                    if fala.is_stale(time.monotonic()):
-                        continue                # perdeu a validade na fila
-                    self._speak(fala)
-                finally:
-                    if self._queue.peek_priority() is None:
-                        self._idle.set()
+                if not self.enabled or not self.available:
+                    continue
+                if fala.is_stale(time.monotonic()):
+                    continue                    # perdeu a validade na fila
+                self._speak(fala)
         finally:
-            self._idle.set()
+            self._queue.idle.set()
             for backend in self._backends:
                 try:
                     backend.shutdown()
@@ -874,12 +923,12 @@ class VoiceEngine:
         Fala usando o primeiro backend que topar.
 
         `interrompe` só é verdadeiro para quem NÃO é crítico: um recado crítico
-        nunca é cortado por outro, senão dois avisos urgentes se anulariam. O
-        fechamento do app corta qualquer fala — ninguém quer esperar a frase
-        terminar para a janela sumir.
+        nunca é cortado por outro, senão dois avisos urgentes se anulariam.
+        Fechar o app ou desligar a voz corta qualquer fala, crítica ou não:
+        quem aperta o mudo quer silêncio agora, não no fim da frase.
         """
         def interrompe() -> bool:
-            if self._stopping.is_set():
+            if self._stopping.is_set() or not self.enabled:
                 return True
             if fala.priority <= PRIORITY_CRITICAL:
                 return False

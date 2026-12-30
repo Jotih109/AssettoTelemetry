@@ -45,10 +45,15 @@ import gzip
 import json
 import os
 import re
+import tempfile
+import time
+import zlib
 from collections import OrderedDict
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from typing import Dict, List, Optional
+
+import numpy as np
 
 from core.paths import get_app_dir
 
@@ -75,6 +80,12 @@ CHANNEL_PRECISION: Dict[str, int] = {
     "tc_intervention": 4,
     "g_lat": 3,
     "g_lon": 3,
+    "fuel": 3,              # mililitro
+    # Pneus: o desgaste de uma volta é de décimos de ponto percentual, então
+    # ele precisa das três casas; temperatura e pressão, não.
+    **{f"tyre_wear_{r}": 3 for r in ("fl", "fr", "rl", "rr")},
+    **{f"tyre_temp_{r}": 1 for r in ("fl", "fr", "rl", "rr")},
+    **{f"tyre_press_{r}": 2 for r in ("fl", "fr", "rl", "rr")},
 }
 
 #: Canais que são inteiros de verdade — gravar "6000.0" no lugar de "6000"
@@ -111,13 +122,31 @@ class RetentionPolicy:
 
     @classmethod
     def from_dict(cls, data: Optional[dict]) -> "RetentionPolicy":
-        if not isinstance(data, dict):
-            return cls()
+        """
+        Política a partir do `config.json`, tolerando valor inválido.
+
+        Cada campo ruim cai no padrão DELE. Isto decide o que é apagado do
+        disco: um `"keep_recent": "duzentas"` não pode nem derrubar o app na
+        abertura nem virar zero e limpar o catálogo.
+        """
         base = cls()
+        if not isinstance(data, dict):
+            return base
+
+        def inteiro(chave: str, padrao: int) -> int:
+            valor = data.get(chave, padrao)
+            if isinstance(valor, bool):
+                return padrao
+            try:
+                return max(0, int(valor))
+            except (TypeError, ValueError, OverflowError):
+                return padrao
+
+        ligada = data.get("enabled", base.enabled)
         return cls(
-            enabled=bool(data.get("enabled", base.enabled)),
-            keep_best=max(0, int(data.get("keep_best", base.keep_best))),
-            keep_recent=max(0, int(data.get("keep_recent", base.keep_recent))),
+            enabled=bool(ligada) if isinstance(ligada, (bool, int)) else base.enabled,
+            keep_best=inteiro("keep_best", base.keep_best),
+            keep_recent=inteiro("keep_recent", base.keep_recent),
         )
 
 
@@ -162,18 +191,27 @@ class LapRecord:
     imported: bool = False
     #: Arquivo herdado de versão anterior (JSON solto, sem compressão)
     legacy: bool = False
+    #: Giro máximo do carro (bloco estático do jogo). 0 = volta gravada antes
+    #: deste campo existir. É o que permite avaliar troca de marcha depois.
+    max_rpm: float = 0.0
 
     # -- conveniências para a interface -------------------------------------
+
+    @property
+    def is_timed_full(self) -> bool:
+        """Volta inteira, com tempo legível e sem passar pelo box."""
+        return (self.full_lap and self.lap_time_ms > 0 and self.points > 0
+                and not self.pit_lap)
 
     @property
     def is_reference_material(self) -> bool:
         """
         Serve como volta de referência?
 
-        Precisa de volta inteira, tempo legível e não ter passado pelo box.
+        Além de inteira e com tempo, precisa ser LIMPA: um tempo feito cortando
+        a pista não é meta que se consiga repetir.
         """
-        return (self.full_lap and self.lap_time_ms > 0 and self.points > 0
-                and not self.pit_lap)
+        return self.valid and self.is_timed_full
 
     @property
     def day_key(self) -> str:
@@ -278,13 +316,32 @@ class LapRecord:
 
 _INVALID_PATH_CHARS = '<>:"/\\|?*'
 
+#: Esperas entre as tentativas de substituir um arquivo ocupado, em segundos.
+REPLACE_RETRY_S = (0.01, 0.02, 0.04, 0.08)
+
+#: Nomes de dispositivo do Windows: `CON`, `NUL.txt`... não viram pasta.
+_RESERVED_NAMES = ({"CON", "PRN", "AUX", "NUL"}
+                   | {f"COM{i}" for i in range(1, 10)}
+                   | {f"LPT{i}" for i in range(1, 10)})
+
 
 def clean_name(name: str, fallback: str) -> str:
-    """Nome de pista/carro utilizável como nome de pasta."""
-    for c in _INVALID_PATH_CHARS:
-        name = name.replace(c, '')
-    name = name.strip()
-    return name if name else fallback
+    """
+    Nome de pista/carro utilizável como nome de pasta.
+
+    O nome vem do jogo ou de um pacote `.apex` de outra pessoa, então não dá
+    para confiar nele: `..` sairia da pasta de dados, e o Windows descarta
+    ponto e espaço no fim em silêncio — `Spa.` e `Spa` seriam a mesma pasta com
+    dois índices em memória.
+    """
+    name = "".join(c for c in str(name or "")
+                   if c not in _INVALID_PATH_CHARS and ord(c) >= 32)
+    name = name.strip().rstrip(". ")
+    if not name:
+        return fallback
+    if name.split(".", 1)[0].strip().upper() in _RESERVED_NAMES:
+        name = f"_{name}"
+    return name
 
 
 # ---------------------------------------------------------------------------
@@ -315,33 +372,65 @@ def suggest_apex_filename(track: str, car: str, rec: "LapRecord") -> str:
     return f"{pista}_{carro}_L{volta}_{tempo}.apex"
 
 
+def _replace_with_retry(src: str, dst: str) -> None:
+    """
+    `os.replace`, insistindo por um instante se o destino estiver ocupado.
+
+    No Windows a troca falha enquanto outro programa tem o arquivo aberto, e o
+    antivírus e o OneDrive abrem justamente o que acabou de ser gravado. São
+    milissegundos; sem insistir, a volta inteira era perdida.
+    """
+    for espera in REPLACE_RETRY_S:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(espera)
+    os.replace(src, dst)
+
+
 def write_bytes_atomic(path: str, payload: bytes) -> bool:
-    """Grava e só então substitui o definitivo — arquivo truncado nunca."""
-    tmp_path = f"{path}.tmp"
+    """
+    Grava e só então substitui o definitivo — arquivo truncado nunca.
+
+    O temporário tem nome único: com um `<arquivo>.tmp` fixo, duas janelas
+    gravando o mesmo índice escreviam uma por cima da outra.
+    """
+    parent = os.path.dirname(os.path.abspath(path))
+    tmp_path = None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp_path, 'wb') as f:
+        os.makedirs(parent, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+                dir=parent, prefix=f".{os.path.basename(path)}.",
+                suffix=".tmp", delete=False) as f:
+            tmp_path = f.name
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
         return True
     except OSError as e:
         print(f"[LapLibrary] Falha ao gravar {os.path.basename(path)}: {e}")
         try:
-            if os.path.exists(tmp_path):
+            if tmp_path and os.path.exists(tmp_path):
                 os.remove(tmp_path)
         except OSError:
             pass
         return False
 
 
-def read_json_file(path: str):
+def read_json_file(path: str, quarantine_corrupt: bool = False):
     """
-    Lê um JSON, comprimido ou não, tolerando arquivo corrompido.
+    Lê um JSON, comprimido ou não. Devolve None se não der para ler.
 
-    Arquivo ilegível é renomeado para *.corrupt: não adianta tentar de novo a
-    cada volta, e jogar fora sem deixar rastro atrapalha quem for investigar.
+    `quarantine_corrupt=True` renomeia o arquivo ILEGÍVEL para `*.corrupt`: não
+    adianta tentar de novo a cada volta, e jogar fora sem deixar rastro
+    atrapalha quem for investigar. Só vale para arquivo que o app mesmo gravou
+    em `telemetry_data/` — um pacote que o piloto escolheu numa pasta dele não
+    é nosso para renomear.
+
+    Falha de ACESSO (arquivo aberto por outro programa, permissão) nunca põe em
+    quarentena: o conteúdo pode estar perfeito.
     """
     try:
         is_gz = path.endswith(".gz") or path.endswith(".apex")
@@ -355,13 +444,24 @@ def read_json_file(path: str):
         opener = gzip.open if is_gz else open
         with opener(path, 'rt', encoding='utf-8') as f:
             return json.load(f)
-    except (OSError, ValueError, UnicodeDecodeError, EOFError) as e:
+    except (OSError, ValueError, EOFError, zlib.error) as e:
         print(f"[LapLibrary] Arquivo inválido, ignorando: {path} ({e})")
-        try:
-            os.replace(path, f"{path}.corrupt")
-        except OSError:
-            pass
+        conteudo_ruim = (not isinstance(e, OSError)
+                         or isinstance(e, gzip.BadGzipFile))
+        if quarantine_corrupt and conteudo_ruim:
+            try:
+                os.replace(path, f"{path}.corrupt")
+            except OSError:
+                pass
         return None
+
+
+def _as_float(value) -> float:
+    """Número do metadado, ou 0.0 quando ausente ou ilegível."""
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def write_json_gzip_atomic(path: str, data: dict) -> bool:
@@ -387,8 +487,10 @@ def compact_telemetry(telemetry: dict) -> dict:
         if key in CHANNEL_INTEGER:
             out[key] = [int(v) for v in values]
         elif key in CHANNEL_PRECISION:
-            nd = CHANNEL_PRECISION[key]
-            out[key] = [round(float(v), nd) for v in values]
+            # numpy, e não round() valor a valor: são ~150 mil números por
+            # volta, arredondados na thread da interface em cima da linha.
+            out[key] = np.round(np.asarray(values, dtype=np.float64),
+                                CHANNEL_PRECISION[key]).tolist()
         else:
             out[key] = values
     return out
@@ -422,13 +524,27 @@ class LapLibrary:
         self.retention = retention or RetentionPolicy()
         self._index_cache: Dict[str, List[LapRecord]] = {}
         self._telemetry_cache: "OrderedDict[str, dict]" = OrderedDict()
+        self._folder_cache: Dict[str, str] = {}
 
     # -- caminhos ------------------------------------------------------------
 
     def folder_for(self, track: str, car: str) -> str:
-        return os.path.join(self.data_dir,
-                            clean_name(track, "UnknownTrack"),
-                            clean_name(car, "UnknownCar"))
+        """
+        Pasta da combinação, sempre dentro de `data_dir`.
+
+        `clean_name` já tira o que permitiria sair dali; a conferência do
+        caminho real é a segunda tranca, porque quem chama isto também APAGA
+        arquivo (retenção, exclusão).
+        """
+        key = self._key(track, car)
+        folder = self._folder_cache.get(key)
+        if folder is None:
+            folder = os.path.join(self.data_dir, *key.split("|"))
+            raiz = os.path.realpath(self.data_dir)
+            if os.path.commonpath([raiz, os.path.realpath(folder)]) != raiz:
+                raise ValueError(f"pasta de voltas fora de {self.data_dir}: {folder}")
+            self._folder_cache[key] = folder
+        return folder
 
     def _index_path(self, track: str, car: str) -> str:
         return os.path.join(self.folder_for(track, car), "index.json")
@@ -456,7 +572,7 @@ class LapLibrary:
         if only_valid:
             recs = [r for r in recs if r.valid]
         if only_full:
-            recs = [r for r in recs if r.is_reference_material]
+            recs = [r for r in recs if r.is_timed_full]
         return recs
 
     def find(self, track: str, car: str, lap_id: str) -> Optional[LapRecord]:
@@ -469,7 +585,7 @@ class LapLibrary:
         path = self._index_path(track, car)
         recs: List[LapRecord] = []
         if os.path.exists(path):
-            data = read_json_file(path)
+            data = read_json_file(path, quarantine_corrupt=True)
             if isinstance(data, dict) and data.get("schema") == SCHEMA_VERSION:
                 for raw in data.get("laps", []):
                     if isinstance(raw, dict):
@@ -516,7 +632,8 @@ class LapLibrary:
         def absorb(rel_path: str, legacy: bool) -> None:
             if rel_path in seen:
                 return
-            data = read_json_file(os.path.join(folder, rel_path))
+            data = read_json_file(os.path.join(folder, rel_path),
+                                  quarantine_corrupt=True)
             if not isinstance(data, dict) or "telemetry" not in data:
                 return
             stem = os.path.basename(rel_path)
@@ -579,7 +696,21 @@ class LapLibrary:
             manual_save=bool(meta.get("manual_save", False)),
             pinned=bool(meta.get("pinned", False)),
             imported=bool(meta.get("imported", False)),
+            max_rpm=_as_float(meta.get("max_rpm")),
         )
+
+    def max_rpm_for(self, track: str, car: str,
+                    rec: Optional[LapRecord] = None) -> float:
+        """
+        Giro máximo do carro desta volta, ou 0.0 se ninguém sabe.
+
+        É característica do CARRO: uma volta antiga, gravada sem o campo,
+        aproveita o valor de qualquer outra da mesma combinação.
+        """
+        if rec is not None and rec.max_rpm > 0:
+            return rec.max_rpm
+        return next((r.max_rpm for r in self.records(track, car)
+                     if r.max_rpm > 0), 0.0)
 
     def _write_index(self, track: str, car: str, recs: List[LapRecord]) -> bool:
         payload = {
@@ -682,6 +813,7 @@ class LapLibrary:
             channels=sorted(k for k, v in telemetry.items() if isinstance(v, list) and v),
             full_lap=full_lap, valid=valid, pit_lap=pit_lap,
             manual_save=manual,
+            max_rpm=_as_float(meta.get("max_rpm")),
         )
 
         recs = self.records(track, car)
@@ -704,25 +836,33 @@ class LapLibrary:
         while len(self._telemetry_cache) > self.CACHE_SIZE:
             self._telemetry_cache.popitem(last=False)
 
-    def load_telemetry(self, track: str, car: str,
-                       rec: LapRecord) -> Optional[dict]:
-        """Telemetria completa de uma volta do índice (None se ilegível)."""
+    def load_telemetry(self, track: str, car: str, rec: LapRecord,
+                       cache: bool = True) -> Optional[dict]:
+        """
+        Telemetria completa de uma volta do índice (None se ilegível).
+
+        `cache=False` é para quem lê voltas em LOTE: um stint de 30 passaria
+        inteiro pelo cache e expulsaria as que estão abertas na tela. O que já
+        está em memória continua sendo aproveitado.
+        """
         if rec is None or not rec.file:
             return None
         key = self._cache_key(track, car, rec)
         cached = self._telemetry_cache.get(key)
         if cached is not None:
-            self._telemetry_cache.move_to_end(key)
+            if cache:
+                self._telemetry_cache.move_to_end(key)
             return cached
         path = os.path.join(self.folder_for(track, car), rec.file)
         if not os.path.exists(path):
             return None
-        data = read_json_file(path)
+        data = read_json_file(path, quarantine_corrupt=True)
         if not isinstance(data, dict) or "telemetry" not in data:
             return None
         telemetry = data["telemetry"]
-        self._telemetry_cache[key] = telemetry
-        self._trim_cache()
+        if cache:
+            self._telemetry_cache[key] = telemetry
+            self._trim_cache()
         return telemetry
 
     def load_ghost(self, track: str, car: str,
@@ -763,7 +903,7 @@ class LapLibrary:
         continua na lista, e você pode voltar a usá-lo como referência.
         """
         candidates = [r for r in self.records(track, car)
-                      if r.is_reference_material and (r.valid or not require_valid)]
+                      if r.is_timed_full and (r.valid or not require_valid)]
         if not candidates:
             return None
         return min(candidates, key=lambda r: r.lap_time_ms)
@@ -785,7 +925,7 @@ class LapLibrary:
             grouped.setdefault(rec.session_id or rec.timestamp[:10], []).append(rec)
         out = []
         for sid, laps in grouped.items():
-            timed = [r for r in laps if r.lap_time_ms > 0 and r.full_lap]
+            timed = [r for r in laps if r.is_reference_material]
             out.append({
                 "session_id": sid,
                 "date_str": laps[0].date_str if laps else "",
@@ -951,6 +1091,10 @@ class LapLibrary:
         res = generator.analyze(
             lap_telemetry,
             ref_telemetry=ref_telemetry,
+            # A mesma biblioteca, não uma nova: o relatório tem que sair dos
+            # dados desta pasta, e não da `telemetry_data/` padrão.
+            library=self,
+            max_rpm=self.max_rpm_for(track, car, rec),
             track_name=track or rec.track,
             car_name=car or rec.car,
             lap_number=rec.lap_number,

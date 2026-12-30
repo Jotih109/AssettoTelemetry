@@ -190,7 +190,8 @@ try:
         assert "182.5 km/h" in win.hud.lbl_speed.text()
         assert win.hud.bar_brake.value() == 95
         assert "FRENAGEM" in win.hud.lbl_pedal_hint.text()
-        assert "4ª" in win.hud.lbl_gear.text()
+        # 4 é como o jogo numera a 3ª (0=Ré, 1=N, 2=1ª)
+        assert win.hud.lbl_gear.text() == "3ª", win.hud.lbl_gear.text()
         assert "Frenagem da Curva 1" in win.hud.lbl_corner_name.text()
 
     check("atualização do HUD de telemetria (velocímetro, pedais, marcha, volante)", test_hud_components)

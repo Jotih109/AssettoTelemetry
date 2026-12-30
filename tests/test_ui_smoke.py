@@ -49,7 +49,11 @@ def check(name, fn):
 
 # A engine não deve rodar: dirigimos os updates na mão, no thread da GUI
 TelemetryEngine.start = lambda self: None
-mw.AUTO_EXPORT_ON_BEST_LAP = False   # não sujar exportacoes/ durante o teste
+
+# Semente fixa, inclusive para o provider simulado: um teste que sorteia dados
+# diferentes a cada vez falha uma vez em cem e ninguém consegue repetir.
+rnd = random.Random(42)
+random.seed(42)
 
 work = tempfile.mkdtemp(prefix="ac_ui_test_")
 old_cwd = os.getcwd()
@@ -73,7 +77,7 @@ try:
         # Só o que o teste ESCREVE vai para o temporário. `track_maps/` é
         # material de leitura versionado no repositório: redirecioná-lo
         # esconderia o mapa da pista MOCK que o teste de curvas usa.
-        root = work if subfolder == "telemetry_data" else _real_base
+        root = _real_base if subfolder == "track_maps" else work
         return _paths.ensure_dir(os.path.join(root, subfolder))
 
     # `core.paths` fica intacto de propósito: `get_app_dir()` resolve
@@ -83,6 +87,7 @@ try:
     _config.get_base_dir = lambda: work
     _sm.get_app_dir = _tmp_app_dir
     _ll.get_app_dir = _tmp_app_dir
+    mw.get_app_dir = _tmp_app_dir
     # O AppConfig é um singleton de processo: zera para ele nascer no temporário
     _config._shared = None
 
@@ -105,22 +110,22 @@ try:
         for i in range(n):
             st = provider.get_state()
             # Campos que só o provider do AC preenche
-            st.g_lat = random.uniform(-2.4, 2.4)
-            st.g_lon = random.uniform(-2.0, 1.4)
-            st.brake_temp = [random.uniform(150, 780) for _ in range(4)]
+            st.g_lat = rnd.uniform(-2.4, 2.4)
+            st.g_lon = rnd.uniform(-2.0, 1.4)
+            st.brake_temp = [rnd.uniform(150, 780) for _ in range(4)]
             st.brake_bias = 0.615
             st.surface_grip = 0.978
             st.wind_speed, st.wind_direction = 3.6, 205.0
             st.session_type, st.race_position = "Practice", 3
             st.session_time_left = 1245.0
             st.tyre_compound, st.car_damage = "Street (ST)", 4.0
-            st.abs_intervention = random.random() * 0.5
-            st.tc_intervention = random.random() * 0.9
+            st.abs_intervention = rnd.random() * 0.5
+            st.tc_intervention = rnd.random() * 0.9
             st.abs_active = st.abs_intervention > 0.02
             st.tc_active = st.tc_intervention > 0.02
-            st.ffb_level = random.uniform(0.4, 0.99)
+            st.ffb_level = rnd.uniform(0.4, 0.99)
             st.fuel_capacity = 95.0
-            st.car_x, st.car_z = random.uniform(-500, 500), random.uniform(-500, 500)
+            st.car_x, st.car_z = rnd.uniform(-500, 500), rnd.uniform(-500, 500)
             base = [92, 88, 86, 85]
             st.tyre_temp_inner = [b + 2 for b in base]
             st.tyre_temp_middle = list(base)
@@ -716,6 +721,19 @@ try:
             from core.voice import PRIORITY_CRITICAL
             assert prioridades[0] == PRIORITY_CRITICAL, prioridades
 
+            # --- Canal mudo na mesa não ocupa a vaga de quem fala ---
+            # A bandeira era escolhida, a mesa a calava, e o pneu crítico que
+            # vinha logo atrás morria junto com ela.
+            faladas.clear()
+            win.voice_mix.set_level("flags", 0)
+            try:
+                win.engineer.reset()
+                win._engineer_clock = 1500.0
+                win._engineer_live_tick(st)
+            finally:
+                win.voice_mix.set_level("flags", 100)
+            assert len(faladas) == 1 and "superaquecido" in faladas[0].lower(), faladas
+
             # --- Botão de voz desliga a fala, mas não o texto ---
             faladas.clear()
             painel.btn_voice.setChecked(False)
@@ -790,16 +808,176 @@ try:
 
     check("estado desconectado", desconectado)
 
+    def cabecalho_acompanha_a_desconexao():
+        """
+        O jogo fecha e a barra lateral continuava dizendo "AO VIVO": o retorno
+        antecipado de `on_telemetry_update` pulava o painel.
+        """
+        from core.models import TelemetryState
+        rotulo = win.sidebar_panel._conn_label
+        win.on_telemetry_update(provider.get_state())
+        assert rotulo.text() == "AO VIVO", rotulo.text()
+        chamadas = []
+        original = win.sidebar_panel.update_panel
+        win.sidebar_panel.update_panel = lambda s: (chamadas.append(s), original(s))
+        try:
+            for _ in range(5):
+                win.on_telemetry_update(TelemetryState(is_connected=False))
+        finally:
+            win.sidebar_panel.update_panel = original
+        assert "AGUARDANDO" in rotulo.text(), rotulo.text()
+        assert len(chamadas) == 1, f"{len(chamadas)} atualizações desconectado"
+        win.on_telemetry_update(provider.get_state())
+        assert rotulo.text() == "AO VIVO", rotulo.text()
+
+    check("a barra lateral mostra a desconexão, uma vez",
+          cabecalho_acompanha_a_desconexao)
+
+    def auto_exporta_so_melhor_volta_nova():
+        """Abrir o app no meio da sessão gravava um PNG da tela vazia."""
+        from core.models import TelemetryState
+        exportadas = []
+        original = win.export_analysis_image
+        win.export_analysis_image = lambda **k: exportadas.append(k["lap_time_str"])
+        assert mw.AUTO_EXPORT_ON_BEST_LAP and win.auto_export_on_best
+
+        def quadro(melhor):
+            st = provider.get_state()
+            st.best_time = melhor
+            win.on_telemetry_update(st)
+
+        try:
+            win.on_telemetry_update(TelemetryState(is_connected=False))
+            for _ in range(3):
+                quadro("1:29.000")          # já existia quando o app conectou
+            assert exportadas == [], exportadas
+            for _ in range(3):
+                quadro("1:28.500")          # esta é nova
+            assert exportadas == ["1:28.500"], exportadas
+
+            # O jogo caiu e voltou com a mesma melhor volta: nada de novo
+            win.on_telemetry_update(TelemetryState(is_connected=False))
+            quadro("1:28.500")
+            assert exportadas == ["1:28.500"], exportadas
+
+            # Sessão sem volta nenhuma: a primeira volta fechada É novidade
+            win._last_exported_best = None
+            win.session_manager.session_best_lap_ghost = (
+                win.session_manager._empty_ghost())
+            quadro("--:--.---")
+            quadro("1:31.000")
+            assert exportadas == ["1:28.500", "1:31.000"], exportadas
+        finally:
+            win.export_analysis_image = original
+
+    check("auto-exportação só dispara em melhor volta NOVA",
+          auto_exporta_so_melhor_volta_nova)
+
+    def delta_sem_referencia_mantem_o_fundo():
+        gs = win.ghost_selector
+        antes = gs.selection()
+        gs.set_selection(gs.REF_NONE)
+        win.on_telemetry_update(provider.get_state())
+        qss = win.card_delta.lbl_val.styleSheet()
+        gs.set_selection(*antes)
+        assert "transparent" in qss and "border: none" in qss, qss
+
+    check("delta sem referência não perde o fundo transparente",
+          delta_sem_referencia_mantem_o_fundo)
+
+    def volta_abandonada_mostra_traco():
+        sm = win.session_manager
+        voltas, historico = list(sm.completed_laps), list(sm.historic_laps)
+        sm.completed_laps[:] = [{"lap_number": 77, "lap_time_str": "",
+                                 "metadata": {}, "telemetry": {}}]
+        sm.historic_laps[:] = historico + [{
+            "lap_number": 77, "s1": "30.100", "s2": "", "s3": "", "total_time": "",
+            "valid": True, "pit_lap": False}]
+        try:
+            win.update_lap_selector_items()
+            assert win.lap_selector.combo.itemText(1) == "Volta 77 — --:--.---", \
+                win.lap_selector.combo.itemText(1)
+            win._last_historic_count = -1
+            win._update_live_lap_history(provider.get_state())
+            linha = win._lap_row_map[77]
+            textos = [win.lap_history_table.item(linha, c).text() for c in range(1, 5)]
+            assert textos == ["30.100", "--.---", "--.---", "--:--.---"], textos
+        finally:
+            sm.completed_laps[:] = voltas
+            sm.historic_laps[:] = historico
+            win.update_lap_selector_items()
+
+    check("volta abandonada aparece com traço, não em branco",
+          volta_abandonada_mostra_traco)
+
     def exportar():
         path = win.export_analysis_image(auto=False)
         assert os.path.exists(path), f"imagem não foi criada: {path}"
+        assert os.path.realpath(path).startswith(os.path.realpath(work)), \
+            f"o teste escreveu fora do temporário: {path}"
+        # E o destino pode ser apontado para qualquer lugar
+        outra = os.path.join(work, "outra_pasta")
+        mw.EXPORT_DIR = outra
+        try:
+            assert os.path.dirname(win.export_analysis_image()) == outra
+        finally:
+            mw.EXPORT_DIR = None
 
     check("exportar imagem da análise", exportar)
+
+    def exportar_da_retorno():
+        """O clique responde no botão: no pythonw o print não aparece."""
+        win._export_feedback.stop()                     # do teste anterior
+        win._end_export_feedback()
+        normal = win.btn_export.text()
+        win.on_export_clicked()
+        assert win.btn_export.text().startswith("SALVO"), win.btn_export.text()
+        assert "exportacoes" in win.btn_export.toolTip(), win.btn_export.toolTip()
+        win.resize(win.width() + 1, win.height())       # não apaga o aviso
+        assert win.btn_export.text().startswith("SALVO")
+        assert win._export_feedback.isActive()
+        win._export_feedback.stop()
+        win._end_export_feedback()
+        assert win.btn_export.text() == normal
+
+        # Pasta que não dá para criar: diz que falhou, e não derruba
+        ocupado = os.path.join(work, "ocupado")
+        open(ocupado, "w").close()
+        mw.EXPORT_DIR = os.path.join(ocupado, "dentro")
+        try:
+            assert win.export_analysis_image() == ""
+        finally:
+            mw.EXPORT_DIR = None
+        assert win.btn_export.text() == "FALHOU"
+        assert "logs" in win.btn_export.toolTip()
+        win._export_feedback.stop()
+        win._end_export_feedback()
+
+    check("exportar imagem dá retorno no botão", exportar_da_retorno)
 
     def redimensionar():
         for w, h in ((1280, 720), (1920, 1080), (1100, 700)):
             win.resize(w, h)
             app.processEvents()
+
+    def redimensionar_respeita_os_graficos():
+        """A altura que o piloto arrastou sobrevive ao tamanho da janela."""
+        win.resize(1280, 900)
+        app.processEvents()
+        antes = win.plot_splitter.sizes()
+        total = sum(antes)
+        win.plot_splitter.setSizes([total // 2, total // 6, total // 6, total // 6])
+        app.processEvents()
+        parte = win.plot_splitter.sizes()[0] / sum(win.plot_splitter.sizes())
+        assert parte > 0.35, "o teste não conseguiu mexer no divisor"
+        win.resize(1400, 1000)
+        app.processEvents()
+        depois = win.plot_splitter.sizes()[0] / sum(win.plot_splitter.sizes())
+        win.plot_splitter.setSizes(antes)
+        assert abs(depois - parte) < 0.05, (parte, depois)
+
+    check("redimensionar respeita a altura dos gráficos",
+          redimensionar_respeita_os_graficos)
 
     # Este vem por ÚLTIMO de propósito: começar uma sessão nova
     # apaga o histórico da tela e o aprendizado do coach, e todo
@@ -832,7 +1010,75 @@ try:
     check("sessão nova zera a tela e preserva o catálogo",
           test_new_session_resets_the_screen)
 
+    def trocar_de_carro_limpa_antes_de_julgar():
+        """
+        Carro novo: a memória do engenheiro some ANTES de ele olhar o quadro, e
+        o coach recebe o histórico do carro novo uma vez só.
+
+        A limpeza vinha no fim do quadro: o engenheiro comparava o tanque e o
+        dano do carro novo com os do antigo, e o aprendizado carregado três
+        linhas acima era apagado e relido do disco.
+        """
+        ordem = []
+        reset, live = win.engineer.reset, win.engineer.analyze_live
+        varre = win.corner_bests.bootstrap
+        win.engineer.reset = lambda: ordem.append("reset") or reset()
+        win.engineer.analyze_live = lambda st, now: ordem.append("live") or live(st, now)
+        win.corner_bests.bootstrap = (
+            lambda *a, **kw: ordem.append("histórico") or varre(*a, **kw))
+        win.engineer_panel.combo_mode.setCurrentIndex(EngineerPanel.MODE_LIVE)
+        try:
+            win._engineer_frame_skip = 14            # este quadro é do engenheiro
+            st = provider.get_state()
+            st.car_name = "Outro Carro"
+            assert win._corners, "sem curvas o teste não prova nada"
+            win.on_telemetry_update(st)
+            assert ordem == ["reset", "histórico", "live"], ordem
+            assert win._coach_seed_signature[1] == win.session_manager.track_car[1]
+        finally:
+            win.engineer.reset, win.engineer.analyze_live = reset, live
+            win.corner_bests.bootstrap = varre
+            win.engineer_panel.combo_mode.setCurrentIndex(EngineerPanel.MODE_LAP)
+
+    check("trocar de carro limpa o engenheiro antes de ele julgar",
+          trocar_de_carro_limpa_antes_de_julgar)
+
+    def volta_de_box_anota_o_tanque():
+        """A volta depois da parada não herda o tanque de antes dela."""
+        sm = win.session_manager
+        antes = sm.completed_laps
+        win.engineer.reset()
+        try:
+            for litros in (50.0, 48.0, 46.0, 44.0):
+                win.engineer.register_fuel(litros)
+            sm.completed_laps = [{"pit_lap": True}]
+            st = provider.get_state()
+            st.fuel = 40.0
+            win._engineer_on_lap_completed(st)
+            assert win.engineer._last_fuel == 40.0, win.engineer._last_fuel
+            assert win.engineer.register_fuel(38.0) is None, "consumo de duas voltas"
+        finally:
+            sm.completed_laps = antes
+
+    check("volta de box anota o nível do tanque", volta_de_box_anota_o_tanque)
+
     check("redimensionar a janela", redimensionar)
+
+    def estudio_reaproveitado_e_fechado():
+        win.on_open_studio_clicked()
+        estudio = win._studio_win
+        estudio.playback.toggle_play()
+        win.on_open_studio_clicked()
+        assert win._studio_win is estudio, "cada clique abria uma janela nova"
+        assert estudio.isVisible()
+        win.close()
+        app.processEvents()
+        assert not estudio.isVisible(), "o estúdio ficou órfão"
+        assert not estudio.playback._timer.isActive(), "o replay continuou rodando"
+
+    # Fecha a janela principal: precisa ser mesmo o último
+    check("o estúdio é um só, e fecha com o dashboard",
+          estudio_reaproveitado_e_fechado)
 
 finally:
     os.chdir(old_cwd)

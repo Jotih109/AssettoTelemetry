@@ -20,21 +20,28 @@ dashboard. Agora as duas leem o mesmo catálogo (`core/lap_library.py`).
 
 import os
 import sys
-from typing import Optional
+
+from core.logging_setup import log_hint, start_app_logging
+
+if __name__ == "__main__":
+    # Antes dos imports pesados: ver ApexView.pyw
+    start_app_logging("mapa")
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QSplitter, QPushButton, QTreeWidget, QTreeWidgetItem, QFileDialog,
-    QAbstractItemView, QComboBox, QMenu, QDialog, QTextEdit, QTabWidget, QFrame,
+    QAbstractItemView, QComboBox, QMenu, QMessageBox, QTabWidget, QFrame,
 )
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QFont
 import pyqtgraph as pg
 
-from core.lap_library import (LapLibrary, LapRecord, RetentionPolicy,
+from core.lap_library import (LapLibrary, RetentionPolicy,
                               APEX_OPEN_FILTER, APEX_SAVE_FILTER,
                               suggest_apex_filename)
+from core.models import format_gear
 from ui import theme as T
+from ui.lap_report_dialog import LapReportDialog
 
 #: Cores das voltas sobrepostas, na ordem de seleção. A primeira é a base:
 #: é contra ela que o delta das outras é medido.
@@ -71,6 +78,7 @@ class LapAnalysisWindow(QMainWindow):
         self.selected = []
         #: [(LapRecord, telemetria, eixo_x, cor)] do que está desenhado
         self._loaded = []
+        self._studio_win = None
 
         self.setWindowTitle("ApexView — Análise pós-sessão")
         self.resize(1400, 880)
@@ -119,8 +127,8 @@ class LapAnalysisWindow(QMainWindow):
                 color: #ffffff;
             }}
         """)
-        self.tabs_main.addTab(self._build_charts(), "🏁 TELEMETRIA & MAPA")
-        self.tabs_main.addTab(self._build_stint_view(), "⏱️ STINT & ESTRATÉGIA")
+        self.tabs_main.addTab(self._build_charts(), "🏁 TELEMETRIA && MAPA")    # && = um "&" na tela
+        self.tabs_main.addTab(self._build_stint_view(), "⏱️ STINT && ESTRATÉGIA")
         self.tabs_main.currentChanged.connect(self._on_main_tab_changed)
 
         splitter.addWidget(self.tabs_main)
@@ -246,6 +254,8 @@ class LapAnalysisWindow(QMainWindow):
                                "(Ctrl+clique compara várias)")
         self.lbl_laps.setStyleSheet(
             f"color: {T.TXT_VALUE}; background: transparent; font-size: 12px;")
+        # Sem quebra, a legenda de quatro voltas alargava a janela inteira
+        self.lbl_laps.setWordWrap(True)
         header.addWidget(self.lbl_laps, 1)
 
         header.addWidget(QLabel("Eixo X:"))
@@ -427,8 +437,30 @@ class LapAnalysisWindow(QMainWindow):
                 f'{track} / {car} — Volta {rec.lap_number} '
                 f'{rec.lap_time_str}{"" if rec.valid else " ⚠"}')
 
-        self._draw_delta(axis_key)
-        self.lbl_laps.setText("&nbsp;&nbsp;".join(legend))
+        aviso = self._aviso_de_mistura()
+        if self._mesma_pista():
+            self._draw_delta(axis_key)
+        if aviso:
+            legend.append(f'<span style="color:{T.WARN};">⚠ {aviso}</span>')
+        self.lbl_laps.setText("&nbsp; ".join(legend))
+
+    def _mesma_pista(self) -> bool:
+        return len({track for track, _car, _rec in self.selected}) <= 1
+
+    def _aviso_de_mistura(self) -> str:
+        """
+        O que não dá para comparar entre as voltas marcadas ("" = nada).
+
+        Em pistas diferentes o metro 800 de uma não é o metro 800 da outra: os
+        traçados se sobrepõem sem sentido e o delta, que casa as voltas por
+        distância, sairia com cara de número certo — por isso nem é desenhado.
+        Carros diferentes na mesma pista é comparação legítima, só avisada.
+        """
+        if not self._mesma_pista():
+            return "PISTAS diferentes: sem delta, e os traçados não se comparam"
+        if len({car for _track, car, _rec in self.selected}) > 1:
+            return "Voltas de carros diferentes"
+        return ""
 
     def _draw_delta(self, axis_key: str):
         """
@@ -499,11 +531,13 @@ class LapAnalysisWindow(QMainWindow):
                 arr = telemetry.get(key) or []
                 return f"{arr[i] * scale:.{nd}f}" if i < len(arr) else "--"
 
+            gears = telemetry.get("gear") or []
+            marcha = format_gear(gears[i] if i < len(gears) else None)
             parts.append(
                 f'<span style="color:{color};">'
                 f'V{rec.lap_number}: {at("speed")} km/h · '
                 f'gás {at("gas", 100.0)}% · freio {at("brake", 100.0)}% · '
-                f'{at("gear", 1.0)}ª · {at("rpm")} rpm</span>')
+                f'{marcha} · {at("rpm")} rpm</span>')
         self.lbl_readout.setText("&nbsp;&nbsp;|&nbsp;&nbsp;".join(parts))
 
     # -- ações ---------------------------------------------------------------
@@ -516,9 +550,26 @@ class LapAnalysisWindow(QMainWindow):
             self.library.set_pinned(track, car, rec.lap_id, not rec.pinned)
         self.reload_catalog()
 
+    def _confirma_apagar(self, marcadas) -> bool:
+        """
+        Apagar não tem volta e o botão fica ao lado dos de exportar.
+
+        A resposta padrão é Não: um Enter dado sem ler não apaga nada.
+        """
+        linhas = [f"• {track} / {car} — Volta {rec.lap_number} · {rec.lap_time_str}"
+                  + ("  (fixada)" if rec.pinned else "")
+                  for track, car, rec in marcadas[:8]]
+        if len(marcadas) > 8:
+            linhas.append(f"… e mais {len(marcadas) - 8}")
+        quantas = "esta volta" if len(marcadas) == 1 else f"estas {len(marcadas)} voltas"
+        return QMessageBox.question(
+            self, "Apagar voltas",
+            f"Apagar {quantas} do disco? Não dá para desfazer.\n\n" + "\n".join(linhas),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+
     def on_delete_clicked(self):
         marcadas = self._selected_records()
-        if not marcadas:
+        if not marcadas or not self._confirma_apagar(marcadas):
             return
         for track, car, rec in marcadas:
             self.library.delete(track, car, rec.lap_id)
@@ -540,7 +591,7 @@ class LapAnalysisWindow(QMainWindow):
         if self.library.export_csv(track, car, rec, path):
             self.lbl_status.setText(f"Exportado: {os.path.basename(path)}")
         else:
-            self.lbl_status.setText("Falha ao exportar (veja o console).")
+            self.lbl_status.setText(f"Falha ao exportar (detalhes em {log_hint()}).")
 
     def on_export_motec(self):
         marcadas = self._selected_records()
@@ -558,7 +609,7 @@ class LapAnalysisWindow(QMainWindow):
         if self.library.export_motec(track, car, rec, path):
             self.lbl_status.setText(f"MoTeC exportado: {os.path.basename(path)}")
         else:
-            self.lbl_status.setText("Falha ao exportar MoTeC (veja o console).")
+            self.lbl_status.setText(f"Falha ao exportar MoTeC (detalhes em {log_hint()}).")
 
     def on_generate_report(self):
         marcadas = self._selected_records()
@@ -566,7 +617,14 @@ class LapAnalysisWindow(QMainWindow):
             self.lbl_status.setText("Selecione pelo menos uma volta para gerar o relatório.")
             return
         track, car, rec = marcadas[0]
-        ref_rec = marcadas[1][2] if len(marcadas) >= 2 else None
+        ref_rec = None
+        if len(marcadas) >= 2:
+            if marcadas[1][:2] == (track, car):
+                ref_rec = marcadas[1][2]
+            else:
+                self.lbl_status.setText(
+                    "A segunda volta marcada é de outra pista ou carro: o relatório "
+                    "usa a melhor volta deste conjunto como referência.")
         dlg = LapReportDialog(self, self.library, track, car, rec, ref_rec=ref_rec)
         dlg.exec_()
 
@@ -641,13 +699,25 @@ class LapAnalysisWindow(QMainWindow):
             self.lbl_status.setText("Erro ao exportar pacote .apex.")
 
     def on_open_studio(self):
-        from ui.telemetry_studio import TelemetryStudioWindow
-        self._studio_win = TelemetryStudioWindow(self.library)
+        if self._studio_win is None:
+            from ui.telemetry_studio import TelemetryStudioWindow
+            self._studio_win = TelemetryStudioWindow(self.library)
+        else:
+            self._studio_win.reload_catalog()
         marcadas = self._selected_records()
         if marcadas:
             track, car, rec = marcadas[0]
             self._studio_win.load_lap(track, car, rec)
         self._studio_win.show()
+        self._studio_win.raise_()
+        self._studio_win.activateWindow()
+
+    def closeEvent(self, event):
+        # O estúdio aberto daqui vai junto: sozinho, ele manteria o processo
+        # (e o replay) vivos depois de a janela principal sumir.
+        if self._studio_win is not None:
+            self._studio_win.close()
+        super().closeEvent(event)
 
     def _on_main_tab_changed(self, index: int):
         if index == 1:
@@ -754,6 +824,7 @@ class LapAnalysisWindow(QMainWindow):
 
     def update_stint_analysis(self):
         avisos_ui = []
+        lap_id = ""         # vazio = o stint mais longo da lista
         marcadas = self._selected_records()
         if not marcadas:
             all_recs = self.library.all_records()
@@ -768,21 +839,21 @@ class LapAnalysisWindow(QMainWindow):
             track, car, rec = marcadas[0]
             all_combo = self.library.records(track, car)
             session_laps = [r for r in all_combo if r.session_id == rec.session_id]
+            lap_id = rec.lap_id
             if len(session_laps) < 2:
-                # Degradação de pneu só faz sentido dentro de um stint. Juntar
-                # sessões diferentes mistura jogos de pneu e dias diferentes,
-                # então a conta sai, mas com o aviso na tela.
-                session_laps = all_combo
+                # Uma volta não é um stint. Vale o mais longo gravado com este
+                # carro nesta pista, dito na tela: não é o da volta marcada.
+                session_laps, lap_id = all_combo, ""
                 avisos_ui.append(
-                    "A sessão marcada tem menos de 2 voltas: a projeção usa TODAS as voltas "
-                    "deste carro/pista, de sessões e jogos de pneu possivelmente diferentes.")
+                    "A sessão marcada tem menos de 2 voltas: mostrando o stint mais longo "
+                    "gravado com este carro nesta pista.")
 
         if not session_laps:
             self.lbl_strat_summary.setText("Nenhuma volta gravada nesta sessão para análise de stint.")
             return
 
         from core.stint_analysis import analyze_stint
-        result = analyze_stint(track, car, session_laps, self.library)
+        result = analyze_stint(track, car, session_laps, self.library, lap_id=lap_id)
 
         if not result.laps_data:
             self.lbl_strat_summary.setText("Voltas incompletas ou sem telemetria suficiente para traçar tendências.")
@@ -828,206 +899,6 @@ class LapAnalysisWindow(QMainWindow):
             f"{corpo}"
         )
         self.lbl_strat_summary.setText(txt)
-
-
-class LapReportDialog(QDialog):
-    """
-    Diálogo modal de visualização e exportação do Relatório de Desempenho.
-    Exibe o diagnóstico da volta (positivos, negativos, onde melhorar e o porquê),
-    permite alternar a volta de referência, copiar para o clipboard ou salvar em arquivo.
-    """
-    def __init__(self, parent, library: LapLibrary, track: str, car: str,
-                 rec: LapRecord, ref_rec: Optional[LapRecord] = None):
-        super().__init__(parent)
-        self.library = library
-        self.track = track
-        self.car = car
-        self.rec = rec
-        self.ref_rec = ref_rec
-        self._raw_content = ""
-
-        self.setWindowTitle(
-            f"Relatório de Desempenho — {track} · {car} · Volta {rec.lap_number} ({rec.lap_time_str})")
-        self.resize(960, 720)
-        self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {T.BG_APP};
-                color: {T.TXT_VALUE};
-                font-family: "{T.FONT_UI}";
-            }}
-            QLabel {{
-                color: {T.TXT_VALUE};
-                font-size: 12px;
-            }}
-            QComboBox {{
-                background-color: {T.BG_INSET};
-                color: {T.TXT_VALUE};
-                border: 1px solid {T.BORDER};
-                padding: 4px 8px;
-                font-size: 12px;
-            }}
-            QPushButton {{
-                background-color: {T.BG_INSET};
-                color: {T.TXT_VALUE};
-                border: 1px solid {T.BORDER};
-                padding: 6px 12px;
-                font-family: "{T.FONT_UI}";
-                font-size: 11px;
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                background-color: {T.BG_HEADER};
-                color: #ffffff;
-            }}
-            QTextEdit {{
-                background-color: {T.BG_INSET};
-                color: {T.TXT_VALUE};
-                border: 1px solid {T.BORDER};
-                padding: 10px;
-                font-family: "Consolas", "{T.FONT_MONO}", monospace;
-                font-size: 12px;
-                line-height: 1.4;
-            }}
-        """)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
-
-        # Header com título e metadados
-        header_box = QHBoxLayout()
-        info_lbl = QLabel(
-            f"<b>Pista:</b> {track} &nbsp;&nbsp;|&nbsp;&nbsp; "
-            f"<b>Carro:</b> {car} &nbsp;&nbsp;|&nbsp;&nbsp; "
-            f"<b>Volta {rec.lap_number}:</b> {rec.lap_time_str}"
-        )
-        info_lbl.setStyleSheet(f"font-size: 13px; color: {T.TXT_VALUE};")
-        header_box.addWidget(info_lbl, 1)
-
-        # Seletores de Referência e Formato
-        header_box.addWidget(QLabel("Referência:"))
-        self.combo_ref = QComboBox()
-        self._populate_references()
-        self.combo_ref.currentIndexChanged.connect(self._on_params_changed)
-        header_box.addWidget(self.combo_ref)
-
-        header_box.addWidget(QLabel("Formato:"))
-        self.combo_format = QComboBox()
-        self.combo_format.addItem("Markdown Renderizado", "md_rendered")
-        self.combo_format.addItem("Markdown Código (.md)", "md_raw")
-        self.combo_format.addItem("Texto Puro (.txt)", "txt")
-        self.combo_format.currentIndexChanged.connect(self._on_params_changed)
-        header_box.addWidget(self.combo_format)
-
-        layout.addLayout(header_box)
-
-        # Área de texto do relatório
-        self.txt_content = QTextEdit()
-        self.txt_content.setReadOnly(True)
-        layout.addWidget(self.txt_content, 1)
-
-        # Barra inferior de ações
-        footer = QHBoxLayout()
-        self.lbl_msg = QLabel("")
-        self.lbl_msg.setStyleSheet(f"color: {T.TXT_UNIT}; font-size: 11px;")
-        footer.addWidget(self.lbl_msg, 1)
-
-        btn_copy = QPushButton("📋 COPIAR TEXTO")
-        btn_copy.setCursor(Qt.PointingHandCursor)
-        btn_copy.setToolTip("Copia o relatório inteiro para a área de transferência")
-        btn_copy.clicked.connect(self.on_copy)
-        footer.addWidget(btn_copy)
-
-        btn_save = QPushButton("💾 SALVAR ARQUIVO...")
-        btn_save.setCursor(Qt.PointingHandCursor)
-        btn_save.setToolTip("Salva o relatório em arquivo Markdown (.md) ou Texto (.txt)")
-        btn_save.clicked.connect(self.on_save)
-        footer.addWidget(btn_save)
-
-        btn_close = QPushButton("FECHAR")
-        btn_close.setCursor(Qt.PointingHandCursor)
-        btn_close.clicked.connect(self.accept)
-        footer.addWidget(btn_close)
-
-        layout.addLayout(footer)
-
-        self._on_params_changed()
-
-    def _populate_references(self):
-        best = self.library.best_lap(self.track, self.car)
-        all_recs = self.library.records(self.track, self.car)
-        valid_recs = [r for r in all_recs if r.lap_id != self.rec.lap_id and r.is_reference_material]
-
-        # 1. Opção Melhor Volta
-        if best and best.lap_id != self.rec.lap_id:
-            self.combo_ref.addItem(f"★ Melhor Volta (PB: {best.lap_time_str})", best)
-        
-        # 2. Outras voltas da sessão/catálogo
-        for r in valid_recs:
-            if best and r.lap_id == best.lap_id:
-                continue
-            self.combo_ref.addItem(f"Volta {r.lap_number} ({r.lap_time_str}) - {r.date_str}", r)
-
-        # 3. Sem referência
-        self.combo_ref.addItem("Sem Referência (Análise Solo)", None)
-
-        # Se passou ref_rec pré-selecionado, seleciona ele
-        if self.ref_rec:
-            for idx in range(self.combo_ref.count()):
-                item_data = self.combo_ref.itemData(idx)
-                if item_data and getattr(item_data, "lap_id", None) == self.ref_rec.lap_id:
-                    self.combo_ref.setCurrentIndex(idx)
-                    break
-
-    def _on_params_changed(self):
-        ref_rec = self.combo_ref.currentData()
-        fmt_option = self.combo_format.currentData()
-
-        # Gera o formato base (md ou txt)
-        is_txt = (fmt_option == "txt")
-        base_fmt = "txt" if is_txt else "md"
-        content = self.library.generate_lap_report(
-            self.track, self.car, self.rec, ref_rec=ref_rec, format=base_fmt)
-
-        if content is None:
-            self.txt_content.setPlainText("Não foi possível carregar a telemetria desta volta.")
-            self._raw_content = ""
-            return
-
-        self._raw_content = content
-
-        if fmt_option == "md_rendered":
-            self.txt_content.setMarkdown(content)
-        else:
-            self.txt_content.setPlainText(content)
-
-        self.lbl_msg.setText("Relatório atualizado.")
-
-    def on_copy(self):
-        if not self._raw_content:
-            return
-        QApplication.clipboard().setText(self._raw_content)
-        self.lbl_msg.setText("✓ Conteúdo copiado para a área de transferência!")
-
-    def on_save(self):
-        if not self._raw_content:
-            return
-        fmt_option = self.combo_format.currentData()
-        ext = "txt" if fmt_option == "txt" else "md"
-        filt = "Markdown (*.md);;Texto Puro (*.txt)" if ext == "md" else "Texto Puro (*.txt);;Markdown (*.md)"
-        sugerido = f"Relatorio_{self.track}_{self.car}_V{self.rec.lap_number}_{self.rec.lap_time_str}.{ext}"
-        sugerido = sugerido.replace(":", "-").replace(" ", "_")
-
-        path, _ = QFileDialog.getSaveFileName(self, "Salvar Relatório de Desempenho", sugerido, filt)
-        if not path:
-            return
-
-        ref_rec = self.combo_ref.currentData()
-        target_fmt = "txt" if path.lower().endswith(".txt") else "md"
-        if self.library.export_report(self.track, self.car, self.rec, path, ref_rec=ref_rec, format=target_fmt):
-            self.lbl_msg.setText(f"✓ Relatório salvo em: {os.path.basename(path)}")
-        else:
-            self.lbl_msg.setText("Falha ao salvar relatório.")
 
 
 def main():

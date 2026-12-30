@@ -6,7 +6,8 @@ Esta camada é puramente analítica: recebe os arrays de telemetria já gravados
 ghosts guardam em `telemetry`) e devolve, para cada curva da pista, as métricas
 que um engenheiro de pista olha primeiro:
 
-    * Ponto de frenagem  — metro em que o freio sai de ~0% e passa de 10%
+    * Ponto de frenagem  — metro em que o freio passa de 10% na freada que
+                           leva ao ápice
     * Velocidade mínima  — o V_min do ápice (e onde ele aconteceu)
     * Ponto de retomada  — metro em que o acelerador volta a 100%
     * Delta da curva     — tempo ganho/perdido SÓ naquele trecho
@@ -48,11 +49,13 @@ o interior da curva devolve "não sei" justamente para o evento que o piloto
 mais precisa situar.
 """
 
+import bisect
 import dataclasses
 import json
 import math
 import os
 import re
+import unicodedata
 from typing import List, Optional
 
 from core.paths import get_app_dir
@@ -90,14 +93,29 @@ MIN_SPLIT_LENGTH_M = 30.0
 
 #: Freio acima disso conta como "está freando".
 BRAKE_ON_THRESHOLD = 0.10
-#: E abaixo disso conta como "pé fora do freio" (o "0%" da definição).
-BRAKE_OFF_THRESHOLD = 0.02
-#: Acelerador a partir disso conta como retomada plena ("100%").
+#: Acelerador a partir disso conta como retomada plena ("100%"). É uma fração
+#: do que o PEDAL entrega na volta, não do curso teórico: ver
+#: `throttle_full_level`.
 THROTTLE_FULL_THRESHOLD = 0.98
+#: Pedal que não passa disto na volta inteira não é pedal mal calibrado: o
+#: piloto é que não foi até o fundo, e aí não existe retomada plena a medir.
+MIN_THROTTLE_TRAVEL = 0.85
 
 #: Quantos metros ANTES do início da curva procurar o ponto de frenagem.
 #: A freada acontece na reta, não dentro da curva.
 BRAKE_LOOKBACK_M = 300.0
+#: Se o carro ganhou mais que isto entre uma freada e o ápice, ele voltou a
+#: acelerar no meio do caminho: aquela freada era de outra curva (km/h).
+REACCELERATION_KMH = 10.0
+#: Até onde as duas pontas da gravação podem ficar da linha de chegada para
+#: que o fim de uma volta emende no começo da outra (m)...
+LAP_SEAM_M = 30.0
+#: ...e quanto a velocidade pode diferir entre elas (km/h). Uma volta que
+#: começou parada no box não continua a que terminou a 250 na reta.
+LAP_SEAM_KMH = 40.0
+#: Fora do trecho gravado não há medida. A folga existe só porque a primeira e
+#: a última amostra nunca caem exatamente em cima da linha (m).
+EDGE_TOLERANCE_M = 5.0
 #: Quantos metros DEPOIS do fim da curva procurar a retomada plena.
 THROTTLE_LOOKAHEAD_M = 250.0
 
@@ -112,6 +130,9 @@ CONSENSUS_LAPS = 3
 #: curva (uma curva tem 80 m ou mais) e grossa o bastante para a votação de
 #: uma pista de 7 km custar mil e poucas posições.
 CONSENSUS_STEP_M = 5.0
+#: Fronteiras entre duas curvas ligadas que caiam a menos disto uma da outra,
+#: em voltas diferentes, são a MESMA fronteira.
+BOUNDARY_TOLERANCE_M = 40.0
 
 #: Versão do detector automático. Sobe sempre que o algoritmo passa a achar
 #: curvas diferentes das que achava antes.
@@ -126,7 +147,8 @@ CONSENSUS_STEP_M = 5.0
 #: 1 -> detecção original (histerese + fusão)
 #: 2 -> corte na troca de mão e no vale; curvatura medida sobre base de 12 m
 #: 3 -> mapa por consenso de voltas limpas (corte de pista deixa de entrar)
-DETECTOR_VERSION = 3
+#: 4 -> o consenso mantém separadas as curvas ligadas e as chicanes
+DETECTOR_VERSION = 4
 
 CORNER_MAPS_DIRNAME = "track_maps"
 
@@ -241,6 +263,9 @@ class CornerComparison:
     corner: Corner
     lap: CornerMetrics
     ref: Optional[CornerMetrics] = None
+    #: Comprimento da pista. Com ele, dois pontos de freada que ficam um de
+    #: cada lado da linha de chegada têm a diferença certa.
+    track_length: float = 0.0
 
     def _delta(self, attr: str) -> Optional[float]:
         a = getattr(self.lap, attr, None)
@@ -251,8 +276,17 @@ class CornerComparison:
 
     @property
     def delta_braking_m(self) -> Optional[float]:
-        """+ = freou mais tarde (mais fundo) que a referência."""
-        return self._delta("braking_point_m")
+        """
+        + = freou mais tarde (mais fundo) que a referência.
+
+        Numa Curva 1 colada na linha, frear aos 4.300 m e frear aos 5 m são
+        quase o mesmo ponto: subtrair direto diria "freou 4 km depois".
+        """
+        a = self.lap.braking_point_m
+        b = self.ref.braking_point_m if self.ref else None
+        if a is None or b is None:
+            return None
+        return signed_dist_to(b, a, self.track_length)
 
     @property
     def delta_v_min(self) -> Optional[float]:
@@ -282,12 +316,39 @@ def corner_maps_dir() -> str:
     return get_app_dir(CORNER_MAPS_DIRNAME)
 
 
+def _slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", (text or "").strip().lower()).strip("_")
+
+
 def track_slug(track_name: str) -> str:
-    """Nome de pista → nome de arquivo estável e seguro."""
-    slug = (track_name or "").strip().lower()
-    slug = slug.replace("—", "-").replace("–", "-")
-    slug = re.sub(r"[^a-z0-9]+", "_", slug)
-    return slug.strip("_") or "unknown_track"
+    """
+    Nome de pista → nome de arquivo estável e seguro.
+
+    O acento vira a letra sem acento ("Autódromo" → `autodromo`), em vez de
+    sumir e partir a palavra em dois. E o prefixo `ks_` cai: é só a marca de
+    conteúdo oficial da Kunos, e a mesma pista chega ora com ele, ora sem.
+    """
+    texto = unicodedata.normalize("NFKD", track_name or "")
+    slug = _slugify("".join(ch for ch in texto if not unicodedata.combining(ch)))
+    if slug.startswith("ks_"):
+        slug = slug[3:]
+    return slug or "unknown_track"
+
+
+def _slug_candidates(track_name: str) -> List[str]:
+    """
+    Nomes de arquivo em que o mapa desta pista pode estar, do melhor ao pior.
+
+    Depois do nome atual vêm os que versões anteriores gravavam (com `ks_`, e
+    com o acento virando `_`): o mapa que você já tem continua valendo. O mapa
+    da pista de mentira do provider MOCK nunca entra aqui — ele só serve a
+    quem tem exatamente aquele nome.
+    """
+    slug = track_slug(track_name)
+    candidatos = [slug, f"ks_{slug}", _slugify(track_name)]
+    if "interlagos" in slug or "jose_carlos_pace" in slug:
+        candidatos += ["interlagos", "ks_interlagos", "autodromo_jose_carlos_pace"]
+    return list(dict.fromkeys(c for c in candidatos if c))
 
 
 def parse_corner_map(data: dict, track_length: float = 0.0) -> Optional[CornerMap]:
@@ -363,22 +424,17 @@ def parse_corner_map(data: dict, track_length: float = 0.0) -> Optional[CornerMa
 
 def load_corner_map(track_name: str, track_length: float = 0.0) -> Optional[CornerMap]:
     """
-    Carrega o mapeamento da pista. O manual tem prioridade sobre o automático.
+    Carrega o mapeamento da pista. O manual tem prioridade sobre o automático —
+    qualquer manual, mesmo guardado sob outro nome da mesma pista.
 
     Retorna None quando a pista não tem nenhum dos dois — aí o chamador deve
     rodar `detect_corners` em cima de uma volta e gravar com `save_corner_map`.
     """
-    slug = track_slug(track_name)
-    possible_slugs = [slug]
-    if "interlagos" in slug or "pace" in slug:
-        for alias in ("interlagos", "ks_interlagos", "autodromo_jose_carlos_pace", "autodromo_jose_carlos_pace_grand_prix_mock"):
-            if alias not in possible_slugs:
-                possible_slugs.append(alias)
-
+    candidatos = _slug_candidates(track_name)
     base = corner_maps_dir()
-    for s in possible_slugs:
-        for filename, source in ((f"{s}.json", "manual"), (f"{s}.auto.json", "auto")):
-            path = os.path.join(base, filename)
+    for sufixo, source in ((".json", "manual"), (".auto.json", "auto")):
+        for s in candidatos:
+            path = os.path.join(base, f"{s}{sufixo}")
             if not os.path.exists(path):
                 continue
             try:
@@ -755,15 +811,24 @@ def _vote_corners(listas: List[List[Corner]], length: float) -> List[Corner]:
     n_casas = max(1, int(length / CONSENSUS_STEP_M))
     votos = [0] * n_casas
     lados = [0] * n_casas
+    fronteiras = []                 # (casa, volta): onde uma curva emenda na outra
 
-    for curvas in listas:
+    for volta, curvas in enumerate(listas):
+        # Uma volta, um voto por casa. Duas curvas coladas dividem a casa da
+        # fronteira, e contando por curva a volta votava duas vezes ali — o
+        # bastante para formar maioria sozinha.
+        lado_da_casa = {}
         for c in curvas:
             i0 = max(0, min(n_casas - 1, int(c.start * n_casas)))
-            i1 = max(0, min(n_casas, int(c.end * n_casas) + 1))
+            i1 = max(i0 + 1, min(n_casas, math.ceil(c.end * n_casas - 1e-9)))
             lado = 1 if c.direction == "R" else (-1 if c.direction == "L" else 0)
             for i in range(i0, i1):
-                votos[i] += 1
-                lados[i] += lado
+                lado_da_casa.setdefault(i, lado)
+        for i, lado in lado_da_casa.items():
+            votos[i] += 1
+            lados[i] += lado
+        for a, b in zip(curvas, curvas[1:]):
+            fronteiras.append(((a.end + b.start) / 2.0 * n_casas, volta))
 
     maioria = len(listas) // 2 + 1
     corners: List[Corner] = []
@@ -773,22 +838,68 @@ def _vote_corners(listas: List[List[Corner]], length: float) -> List[Corner]:
             i += 1
             continue
         inicio = i
-        soma_lado = 0
         while i < n_casas and votos[i] >= maioria:
-            soma_lado += lados[i]
             i += 1
-        fim = i
-        if (fim - inicio) * CONSENSUS_STEP_M < MIN_CORNER_LENGTH_M:
-            continue
-        idx = len(corners) + 1
-        corners.append(Corner(
-            index=idx,
-            name=f"Curva {idx}",
-            start=max(0.0, min(1.0, inicio / n_casas)),
-            end=max(0.0, min(1.0, fim / n_casas)),
-            direction="R" if soma_lado > 0 else ("L" if soma_lado < 0 else ""),
-        ))
+        limites = [inicio] + _consensus_cuts(lados, fronteiras, inicio, i,
+                                             maioria) + [i]
+        for a, b in zip(limites, limites[1:]):
+            if (b - a) * CONSENSUS_STEP_M < MIN_CORNER_LENGTH_M:
+                continue
+            soma_lado = sum(lados[a:b])
+            idx = len(corners) + 1
+            corners.append(Corner(
+                index=idx,
+                name=f"Curva {idx}",
+                start=max(0.0, min(1.0, a / n_casas)),
+                end=max(0.0, min(1.0, b / n_casas)),
+                direction="R" if soma_lado > 0 else ("L" if soma_lado < 0 else ""),
+            ))
     return corners
+
+
+def _consensus_cuts(lados: List[int], fronteiras: list, inicio: int, fim: int,
+                    maioria: int) -> List[int]:
+    """
+    Onde partir um bloco contínuo de casas "aqui é curva".
+
+    Curvas ligadas são contíguas: nas casas, o esse do Senna é um bloco só, e
+    lê-lo como uma curva desfaria a separação que cada volta já tinha achado.
+    Duas coisas partem o bloco: a fronteira que a maioria das voltas pôs no
+    mesmo lugar, e a troca de mão — que nunca é a mesma curva.
+    """
+    folga = BOUNDARY_TOLERANCE_M / CONSENSUS_STEP_M
+    cortes = []
+    grupo = []
+
+    def fecha_grupo():
+        if len({volta for _, volta in grupo}) >= maioria:
+            casas = sorted(casa for casa, _ in grupo)
+            cortes.append(int(round(casas[len(casas) // 2])))
+
+    for casa, volta in sorted(f for f in fronteiras if inicio < f[0] < fim):
+        if grupo and casa - grupo[0][0] > folga:
+            fecha_grupo()
+            grupo = []
+        grupo.append((casa, volta))
+    fecha_grupo()
+
+    lado = 0
+    for i in range(inicio, fim):
+        atual = (lados[i] > 0) - (lados[i] < 0)
+        if atual and lado and atual != lado:
+            if all(abs(i - c) > folga for c in cortes):
+                cortes.append(i)
+        lado = atual or lado
+
+    # Um corte que deixe um retalho menor que uma curva não é fronteira
+    minimo = MIN_CORNER_LENGTH_M / CONSENSUS_STEP_M
+    aceitos = []
+    anterior = inicio
+    for c in sorted(cortes):
+        if c - anterior >= minimo and fim - c >= minimo:
+            aceitos.append(c)
+            anterior = c
+    return aceitos
 
 
 def build_consensus_corner_map(track_name: str, telemetries: List[dict],
@@ -873,11 +984,29 @@ CORNER_LABEL_NAME = "nome"
 #: importa a configuração de propósito, para continuar testável sozinho.
 label_style = CORNER_LABEL_NUMBER
 
-#: As três fases de uma curva, na ordem em que o piloto as vive.
+#: As fases de uma curva, na ordem em que o piloto as vive.
 PHASE_BRAKING = "freada"
 PHASE_ENTRY = "entrada"
 PHASE_APEX = "ápice"
 PHASE_EXIT = "saída"
+
+
+def signed_dist_to(d: float, target: float, track_length: float) -> float:
+    """
+    Quantos metros faltam de `d` até `target` no sentido da volta.
+
+    Positivo = o alvo está à frente; negativo = já ficou para trás. A pista é
+    um círculo: aos 4.290 m de uma volta de 4.309 m, um ponto aos 100 m está
+    119 m à FRENTE, e não quatro quilômetros atrás. Sem isso a Curva 1 só
+    existia depois da linha de chegada, tarde demais para avisar da freada.
+
+    Com `track_length` zero (desconhecido) é a subtração comum.
+    """
+    falta = float(target) - float(d)
+    if track_length <= 0:
+        return falta
+    falta %= track_length
+    return falta - track_length if falta > track_length / 2.0 else falta
 
 
 def corner_at(corners: List[Corner], track_length: float, meters: float,
@@ -894,12 +1023,14 @@ def corner_at(corners: List[Corner], track_length: float, meters: float,
     A janela de aproximação é generosa de propósito (250 m): é o trecho em que
     o piloto está freando para aquela curva, e é ali que aparecem o ABS e a
     roda travada.
+
+    As distâncias são circulares: uma freada pouco antes da linha de chegada é
+    da Curva 1, e não uma "saída da última curva".
     """
     if not corners or track_length <= 0:
         return None, ""
 
     d = float(meters)
-    melhor = None
     for corner in corners:
         inicio = corner.start_m(track_length)
         fim = corner.end_m(track_length)
@@ -910,14 +1041,20 @@ def corner_at(corners: List[Corner], track_length: float, meters: float,
             fase = (PHASE_ENTRY if frac < 0.33
                     else PHASE_EXIT if frac > 0.75 else PHASE_APEX)
             return corner, fase
-        if inicio - approach_m <= d < inicio:
-            # Freando para esta curva. Pode haver outra candidata (uma curva
-            # anterior cuja saída também alcança este ponto); a freada é mais
-            # informativa, então ela ganha e a busca para aqui.
-            return corner, PHASE_BRAKING
-        if fim < d <= fim + exit_m and melhor is None:
-            melhor = (corner, PHASE_EXIT)
-    return melhor if melhor else (None, "")
+
+    # Fora de toda curva: a freada da próxima é mais informativa que a saída
+    # da anterior, então ela é procurada primeiro.
+    freando = [(falta, c.index, c) for c in corners
+               if 0.0 < (falta := signed_dist_to(d, c.start_m(track_length),
+                                                 track_length)) <= approach_m]
+    if freando:
+        return min(freando)[2], PHASE_BRAKING
+    saindo = [(passou, c.index, c) for c in corners
+              if 0.0 < (passou := signed_dist_to(c.end_m(track_length), d,
+                                                 track_length)) <= exit_m]
+    if saindo:
+        return min(saindo)[2], PHASE_EXIT
+    return None, ""
 
 
 def corner_label(corner: Optional[Corner]) -> str:
@@ -947,6 +1084,10 @@ def corner_detail_name(corner: Optional[Corner]) -> str:
     return nome if nome and nome != corner_label(corner) else ""
 
 
+#: Femininas de nome de curva que não terminam em "a" nem em "-ção".
+_FEMININE_WORDS = frozenset({"chicane", "variante"})
+
+
 def is_feminine(name: str) -> bool:
     """
     "na Ferradura" x "no Pinheirinho".
@@ -958,11 +1099,17 @@ def is_feminine(name: str) -> bool:
     O teste é na PRIMEIRA palavra, não na última: as curvas detectadas
     automaticamente chamam-se "Curva 7", que termina em dígito — olhando só o
     fim, o engenheiro dizia "no Curva 7" em toda pista sem mapeamento manual.
+
+    Fora do "a" ficam as terminadas em -ção ("na Junção"), as poucas palavras
+    de `_FEMININE_WORDS` e "C7", o nome de uma curva sem nome no mapa.
     """
     palavras = (name or "").strip().split()
     if not palavras:
         return False
-    return palavras[0].lower().rstrip(",").endswith("a")
+    primeira = palavras[0].lower().rstrip(",")
+    return (primeira.endswith(("a", "ção", "cao"))
+            or primeira in _FEMININE_WORDS
+            or re.fullmatch(r"c\d+", primeira) is not None)
 
 
 def corner_article(name: str, preposition: str = "em") -> str:
@@ -1006,15 +1153,24 @@ def where_phrase(corner: Optional[Corner], phase: str = "") -> str:
 
 def _interp_at(distances: List[float], values: List[float],
                target_m: float) -> Optional[float]:
-    """Valor de um canal na distância pedida, interpolado linearmente."""
+    """
+    Valor de um canal na distância pedida, interpolado linearmente.
+
+    Fora do trecho gravado devolve None (com EDGE_TOLERANCE_M de folga nas
+    pontas). Repetir o valor da ponta parecia inofensivo e corrompia recorde:
+    numa gravação que começava no meio da curva, a entrada e a primeira
+    amostra viravam o mesmo instante, e a "melhor passagem" daquela curva
+    ficava segundos mais rápida do que é possível — para sempre.
+    """
     n = min(len(distances), len(values))
     if n == 0:
         return None
     if target_m <= distances[0]:
-        return float(values[0])
+        perto = distances[0] - target_m <= EDGE_TOLERANCE_M
+        return float(values[0]) if perto else None
     if target_m >= distances[n - 1]:
-        return float(values[n - 1])
-    import bisect
+        perto = target_m - distances[n - 1] <= EDGE_TOLERANCE_M
+        return float(values[n - 1]) if perto else None
     i = bisect.bisect_left(distances, target_m, 0, n)
     if i <= 0:
         return float(values[0])
@@ -1039,26 +1195,134 @@ def time_at_distance(telemetry: dict, target_m: float) -> Optional[float]:
 
 def _index_range(distances: List[float], from_m: float, to_m: float) -> range:
     """Índices cuja distância cai em [from_m, to_m]."""
-    import bisect
     lo = bisect.bisect_left(distances, from_m)
     hi = bisect.bisect_right(distances, to_m)
     return range(max(0, lo), min(len(distances), hi))
 
 
+def throttle_full_level(gases: List[float]) -> float:
+    """
+    A partir de quanto o acelerador conta como "no fundo", NESTA volta.
+
+    Pedal real raramente devolve 1.0: um batente gasto ou uma calibração
+    folgada para em 0,95 com o pé no chão. Com um limiar absoluto de 0,98 esse
+    piloto não teria retomada plena em curva nenhuma. O percentil 99 da volta
+    diz onde fica o fundo do pedal dele sem se deixar levar por um pico solto.
+    """
+    if not gases:
+        return THROTTLE_FULL_THRESHOLD
+    ordenado = sorted(gases)
+    fundo = float(ordenado[min(len(ordenado) - 1, int(0.99 * len(ordenado)))])
+    if not MIN_THROTTLE_TRAVEL <= fundo < 1.0:
+        return THROTTLE_FULL_THRESHOLD
+    return THROTTLE_FULL_THRESHOLD * fundo
+
+
+def _braking_window(telemetry: dict, previous: Optional[dict], from_m: float,
+                    to_m: float, length: float):
+    """
+    Distância, freio e velocidade do trecho onde procurar a freada, na ordem
+    em que o carro passou por ele, mais o freio da amostra anterior.
+
+    `from_m` negativo quer dizer "antes da linha de chegada": esse pedaço está
+    no fim da volta ANTERIOR. Sem ela, o fim da própria volta serve — é o mesmo
+    piloto freando para a mesma curva, uma volta depois. Só emenda se as duas
+    pontas chegam à linha em velocidade parecida; uma volta que começou no box
+    não tem o que continuar.
+    """
+    dist, freio, vel = [], [], []
+
+    def junta(tel, indices):
+        b, v = tel.get("brake") or [], tel.get("speed") or []
+        for i in indices:
+            if i >= len(b):
+                break
+            dist.append(float(tel["distance"][i]))
+            freio.append(float(b[i]))
+            vel.append(float(v[i]) if i < len(v) else 0.0)
+
+    def antes_de(tel, i):
+        b = tel.get("brake") or []
+        return float(b[i - 1]) if 0 < i <= len(b) else None
+
+    distances = telemetry["distance"]
+    anterior = None
+    if from_m < 0.0:
+        fonte = previous if (previous or {}).get("distance") else telemetry
+        d_f, v_f = fonte["distance"], fonte.get("speed") or []
+        v_t = telemetry.get("speed") or []
+        emenda = (length - d_f[-1] <= LAP_SEAM_M and distances[0] <= LAP_SEAM_M
+                  and (not v_f or not v_t
+                       or abs(v_f[-1] - v_t[0]) <= LAP_SEAM_KMH))
+        if emenda:
+            cauda = _index_range(d_f, length + from_m, d_f[-1])
+            junta(fonte, cauda)
+            anterior = antes_de(fonte, cauda.start)
+        from_m = 0.0
+
+    trecho = _index_range(distances, from_m, to_m)
+    if not dist:
+        anterior = antes_de(telemetry, trecho.start)
+    junta(telemetry, trecho)
+    return dist, freio, vel, anterior
+
+
+def _braking_onset(freio: List[float], vel: List[float],
+                   anterior: Optional[float]) -> Optional[int]:
+    """
+    Índice em que começou a freada que leva ao ápice (o fim da janela).
+
+    O começo é a SUBIDA pelo limiar, seja rápida ou devagar: exigir que o pedal
+    saísse de zero num quadro só deixava sem ponto de freada justamente quem
+    freia progressivo. E ela é procurada do ápice para trás, enquanto o carro
+    só perdeu velocidade: uma freada seguida de aceleração era de outra curva,
+    e um toque extra no meio da entrada não vira "o ponto de freada".
+    """
+    zonas = []                      # [início, fim, o início está na janela?]
+    if anterior is None:            # gravação começa aqui: não dá para saber
+        anterior = freio[0] if freio else 0.0
+    pisado = False
+    for i, valor in enumerate(freio):
+        if valor > BRAKE_ON_THRESHOLD:
+            if not pisado:
+                zonas.append([i, i, anterior <= BRAKE_ON_THRESHOLD])
+            zonas[-1][1] = i
+            pisado = True
+        else:
+            pisado = False
+        anterior = valor
+
+    comeco = None
+    limite = len(freio) - 1
+    for ini, fim, visto in reversed(zonas):
+        if max(vel[fim:limite + 1]) - vel[fim] > REACCELERATION_KMH:
+            break
+        if visto:
+            comeco = ini
+        limite = ini
+    return comeco
+
+
 def analyze_corner(telemetry: dict, corner: Corner, track_length: float = 0.0,
                    search_from_m: float = None,
-                   search_to_m: float = None) -> CornerMetrics:
+                   search_to_m: float = None,
+                   throttle_full: float = None,
+                   previous: dict = None) -> CornerMetrics:
     """
     Calcula as métricas da curva sobre os arrays de uma volta:
       * Ponto de início de frenagem (m) e velocidade na frenagem (km/h)
       * Velocidade mínima no ápice (km/h) e metro do ápice (m)
       * Ponto de retomada de aceleração (m) e porcentagem de acelerador (%)
       * Tempo do trecho da curva (s)
+
+    `search_from_m` negativo significa "antes da linha de chegada" (ver
+    `search_bounds`). `previous` é a volta anterior, quando quem chama a tem:
+    é nela que está uma freada feita antes da linha. `throttle_full` evita
+    refazer `throttle_full_level` a cada curva.
     """
     distances = telemetry.get("distance") or []
     times = telemetry.get("times") or []
     speeds = telemetry.get("speed") or []
-    brakes = telemetry.get("brake") or []
     gases = telemetry.get("gas") or []
 
     metrics = CornerMetrics(corner=corner)
@@ -1089,20 +1353,18 @@ def analyze_corner(telemetry: dict, corner: Corner, track_length: float = 0.0,
         metrics.v_min = None
         metrics.v_min_m = None
 
-    # --- Ponto de frenagem: primeiro cruzamento 0% -> >10% antes do ápice ---
-    brake_from = max(0.0, start_m - BRAKE_LOOKBACK_M)
+    # --- Ponto de frenagem: onde começou a freada que levou ao ápice ---
+    brake_from = start_m - BRAKE_LOOKBACK_M
     if search_from_m is not None:
         brake_from = max(brake_from, float(search_from_m))
     brake_to = metrics.v_min_m if metrics.v_min_m is not None else end_m
 
-    for i in _index_range(distances, brake_from, brake_to):
-        if i >= len(brakes) or i == 0:
-            continue
-        if brakes[i] > BRAKE_ON_THRESHOLD:
-            if brakes[i - 1] <= BRAKE_OFF_THRESHOLD or (brakes[i - 1] < BRAKE_ON_THRESHOLD and (i < 2 or brakes[i - 2] <= 0.05)):
-                metrics.braking_point_m = float(distances[i])
-                metrics.braking_speed = float(speeds[i]) if i < len(speeds) else None
-                break
+    dist, freio, vel, antes = _braking_window(telemetry, previous, brake_from,
+                                              brake_to, length)
+    comeco = _braking_onset(freio, vel, antes)
+    if comeco is not None:
+        metrics.braking_point_m = dist[comeco]
+        metrics.braking_speed = vel[comeco] if speeds else None
 
     # --- Ponto de retomada: acelerador de volta a 100% saindo da curva ---
     throttle_from = metrics.v_min_m if metrics.v_min_m is not None else start_m
@@ -1110,6 +1372,8 @@ def analyze_corner(telemetry: dict, corner: Corner, track_length: float = 0.0,
     if search_to_m is not None:
         throttle_to = min(throttle_to, float(search_to_m))
 
+    if throttle_full is None:
+        throttle_full = throttle_full_level(gases)
     max_gas_seen = 0.0
     for i in _index_range(distances, throttle_from, throttle_to):
         if i >= len(gases):
@@ -1117,7 +1381,7 @@ def analyze_corner(telemetry: dict, corner: Corner, track_length: float = 0.0,
         g = float(gases[i])
         if g > max_gas_seen:
             max_gas_seen = g
-        if gases[i] >= THROTTLE_FULL_THRESHOLD:
+        if g >= throttle_full:
             metrics.throttle_point_m = float(distances[i])
             metrics.throttle_pct = 100.0
             break
@@ -1133,10 +1397,17 @@ def search_bounds(corners: List[Corner], i: int, track_length: float):
     Até onde a busca da curva `i` pode ir para trás e para frente.
     Usa o ponto médio da curva vizinha para permitir janela de busca
     mesmo em curvas contíguas.
+
+    A vizinha de trás da PRIMEIRA curva é a última da volta, do outro lado da
+    linha: o limite dela sai negativo ("tantos metros antes da linha").
     """
     if i > 0:
         c_prev = corners[i - 1]
         from_m = (c_prev.start_m(track_length) + c_prev.end_m(track_length)) / 2.0
+    elif track_length > 0:
+        ultima = corners[-1]
+        from_m = ((ultima.start_m(track_length) + ultima.end_m(track_length)) / 2.0
+                  - track_length)
     else:
         from_m = None
 
@@ -1153,10 +1424,12 @@ def analyze_lap(telemetry: dict, corners: List[Corner],
                 track_length: float = 0.0) -> List[CornerMetrics]:
     """Roda `analyze_corner` para todas as curvas da pista."""
     length = float(track_length or 0.0) or max(telemetry.get("distance") or [0.0])
+    fundo = throttle_full_level(telemetry.get("gas") or [])
     out = []
     for i, corner in enumerate(corners):
         from_m, to_m = search_bounds(corners, i, length)
-        out.append(analyze_corner(telemetry, corner, length, from_m, to_m))
+        out.append(analyze_corner(telemetry, corner, length, from_m, to_m,
+                                  throttle_full=fundo))
     return out
 
 
@@ -1170,14 +1443,12 @@ def compare_laps(lap_telemetry: dict, ref_telemetry: dict, corners: List[Corner]
     """
     ref_has_data = bool((ref_telemetry or {}).get("distance"))
     length = float(track_length or 0.0) or max(lap_telemetry.get("distance") or [0.0])
-    out = []
-    for i, corner in enumerate(corners):
-        from_m, to_m = search_bounds(corners, i, length)
-        lap_m = analyze_corner(lap_telemetry, corner, length, from_m, to_m)
-        ref_m = (analyze_corner(ref_telemetry, corner, length, from_m, to_m)
-                 if ref_has_data else None)
-        out.append(CornerComparison(corner=corner, lap=lap_m, ref=ref_m))
-    return out
+    da_volta = analyze_lap(lap_telemetry, corners, length)
+    da_ref = (analyze_lap(ref_telemetry, corners, length)
+              if ref_has_data else [None] * len(da_volta))
+    return [CornerComparison(corner=corner, lap=lap_m, ref=ref_m,
+                             track_length=length)
+            for corner, lap_m, ref_m in zip(corners, da_volta, da_ref)]
 
 
 def worst_corner(comparisons: List[CornerComparison]) -> Optional[CornerComparison]:

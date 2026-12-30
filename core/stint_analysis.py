@@ -18,6 +18,11 @@ volta é marcada (`wear_measured`, `fuel_measured`, `temps_measured`); a
 regressão correspondente não roda, a projeção volta zerada e o motivo entra em
 `warnings`. Um cliff projetado em cima de número chutado é pior que nenhum
 cliff: o piloto pararia no box confiando numa conta que ninguém fez.
+
+**Um stint termina na parada.** Uma sessão com troca de pneu são duas retas de
+desgaste, não uma: ajustar uma só por cima do salto de 70% para 100% dava uma
+taxa menor que a real — às vezes positiva — e um cliff longe demais. As voltas
+são separadas por `split_stints` e cada análise é de UM stint.
 """
 
 from __future__ import annotations
@@ -30,6 +35,17 @@ from core.lap_library import LapLibrary, LapRecord
 #: Abaixo disto uma regressão não diz nada: com um ponto só não há reta, e com
 #: dois qualquer ruído vira tendência.
 MIN_PONTOS_REGRESSAO = 3
+
+#: Quanto o pneu (pontos percentuais) ou o tanque (litros) precisam SUBIR de uma
+#: volta para a outra para haver uma parada no meio. Em pista os dois só caem; a
+#: folga cobre o arredondamento da gravação.
+TYRE_CHANGE_MIN_PCT = 1.0
+REFUEL_MIN_L = 1.0
+
+#: Inclinação de desgaste (%/volta) abaixo da qual o pneu não está gastando: é
+#: resto de ponto flutuante, e dividir por ela projetaria um cliff na volta
+#: 40 milhões.
+WEAR_SLOPE_MIN = 0.0005
 
 
 @dataclasses.dataclass
@@ -50,6 +66,11 @@ class LapStintData:
     temps_measured: bool = False
     #: Litros no INÍCIO da volta (só com `fuel_measured`)
     fuel_start: float = 0.0
+    #: Pneus no INÍCIO da volta (só com `wear_measured`)
+    tyre_wear_start: List[float] = dataclasses.field(default_factory=list)
+    lap_id: str = ""
+    #: Houve volta de box entre a anterior da lista e esta?
+    after_pit: bool = False
 
     @property
     def worst_tyre_wear(self) -> float:
@@ -100,6 +121,10 @@ class StintAnalysisResult:
 
     #: O que NÃO pôde ser calculado, e por quê. Vazio = tudo veio de medição.
     warnings: List[str] = dataclasses.field(default_factory=list)
+
+    #: Qual dos stints da lista de voltas é este (1..`stint_count`)
+    stint_number: int = 1
+    stint_count: int = 1
 
     @property
     def has_wear_model(self) -> bool:
@@ -165,19 +190,23 @@ def extract_stint_laps(track: str, car: str, laps: List[LapRecord],
     Volta sem os canais entra na lista assim mesmo — o tempo dela ainda serve
     para a regressão de ritmo —, só que com os campos vazios e as flags
     `*_measured` em `False`.
+
+    Volta de box não entra (o tempo dela não é ritmo), mas a volta seguinte
+    fica marcada com `after_pit`: é a fronteira entre dois stints.
     """
-    sorted_laps = sorted(
-        [r for r in laps if r.lap_time_ms > 0 and r.full_lap and not r.pit_lap],
-        key=lambda r: (r.timestamp, r.lap_number)
-    )
-    if not sorted_laps:
-        return []
-
     stint_laps: List[LapStintData] = []
+    passou_no_box = False
 
-    for idx, rec in enumerate(sorted_laps):
+    for rec in sorted(laps, key=lambda r: (r.timestamp, r.lap_number)):
+        if rec.pit_lap:
+            passou_no_box = True
+            continue
+        if rec.lap_time_ms <= 0 or not rec.full_lap:
+            continue
+        after_pit, passou_no_box = passou_no_box, False
+
         lap_time_s = float(rec.lap_time_ms) / 1000.0
-        telemetry = library.load_telemetry(track, car, rec) or {}
+        telemetry = library.load_telemetry(track, car, rec, cache=False) or {}
 
         # 1. Combustível — só o que o canal disser.
         fuel_ch = _canal(telemetry, "fuel")
@@ -200,11 +229,13 @@ def extract_stint_laps(track: str, car: str, laps: List[LapRecord],
                  ("tyre_wear_rl", "tyre_wear_2"), ("tyre_wear_rr", "tyre_wear_3"))
         canais_wear = [_canal(telemetry, *nomes) for nomes in eixos]
         tyre_wear: List[float] = []
+        tyre_wear_start: List[float] = []
         if all(c is not None for c in canais_wear):
             try:
                 tyre_wear = [float(c[-1]) for c in canais_wear]
+                tyre_wear_start = [float(c[0]) for c in canais_wear]
             except (TypeError, ValueError):
-                tyre_wear = []
+                tyre_wear, tyre_wear_start = [], []
         wear_measured = len(tyre_wear) == 4
 
         # 3. Temperaturas médias [FL, FR, RL, RR]
@@ -219,7 +250,7 @@ def extract_stint_laps(track: str, car: str, laps: List[LapRecord],
         temps_measured = len(tyre_temp_avg) == 4
 
         stint_laps.append(LapStintData(
-            lap_number=rec.lap_number if rec.lap_number > 0 else (idx + 1),
+            lap_number=rec.lap_number if rec.lap_number > 0 else (len(stint_laps) + 1),
             lap_time_s=lap_time_s,
             lap_time_str=rec.lap_time_str,
             tyre_wear=tyre_wear,
@@ -232,9 +263,54 @@ def extract_stint_laps(track: str, car: str, laps: List[LapRecord],
             fuel_measured=fuel_measured,
             temps_measured=temps_measured,
             fuel_start=round(fuel_start, 2),
+            tyre_wear_start=tyre_wear_start,
+            lap_id=rec.lap_id,
+            after_pit=after_pit,
         ))
 
     return stint_laps
+
+
+def _parou_entre(antes: LapStintData, depois: LapStintData) -> bool:
+    """
+    Houve uma parada entre estas duas voltas?
+
+    A volta de box é o sinal direto, mas nem sempre está na lista: a limpeza
+    automática a apaga e uma volta abortada não a grava. O salto dos canais
+    pega esses casos — pneu não rejuvenesce e tanque não enche sozinho.
+    """
+    if depois.after_pit:
+        return True
+    if antes.session_id and depois.session_id and antes.session_id != depois.session_id:
+        return True
+    if (antes.fuel_measured and depois.fuel_measured
+            and depois.fuel_start - antes.fuel_level > REFUEL_MIN_L):
+        return True
+    return (antes.wear_measured and depois.wear_measured
+            and any(novo - velho > TYRE_CHANGE_MIN_PCT
+                    for velho, novo in zip(antes.tyre_wear, depois.tyre_wear_start)))
+
+
+def split_stints(laps: List[LapStintData]) -> List[List[LapStintData]]:
+    """Separa as voltas (em ordem) nos stints entre uma parada e outra."""
+    stints: List[List[LapStintData]] = []
+    for lap in laps:
+        if not stints or _parou_entre(stints[-1][-1], lap):
+            stints.append([])
+        stints[-1].append(lap)
+    return stints
+
+
+def _escolher_stint(stints: List[List[LapStintData]], lap_id: str) -> int:
+    """
+    O stint da volta pedida; sem ela, o mais longo — é o que tem pontos para a
+    regressão — e, no empate, o mais recente.
+    """
+    if lap_id:
+        for i, stint in enumerate(stints):
+            if any(l.lap_id == lap_id for l in stint):
+                return i
+    return max(range(len(stints)), key=lambda i: (len(stints[i]), i))
 
 
 def _resultado_vazio(track: str, car: str, sid: str, cliff_threshold_pct: float,
@@ -254,20 +330,29 @@ def _resultado_vazio(track: str, car: str, sid: str, cliff_threshold_pct: float,
 def analyze_stint(track: str, car: str, session_laps: List[LapRecord],
                   library: LapLibrary,
                   cliff_threshold_pct: float = 40.0,
-                  fuel_capacity: float = 100.0) -> StintAnalysisResult:
+                  fuel_capacity: float = 100.0,
+                  lap_id: str = "") -> StintAnalysisResult:
     """
     Regressão do stint e projeção de box, só com o que foi medido.
 
     Cada bloco (desgaste, ritmo, combustível) é calculado de forma
     independente: um stint sem canal de pneu ainda rende a degradação de
     ritmo, e o que faltou sai em `warnings`.
-    """
-    stint_laps = extract_stint_laps(track, car, session_laps, library)
-    sid = session_laps[0].session_id if session_laps else "current"
 
-    if not stint_laps:
+    `session_laps` pode ter mais de um stint: analisa-se o que contém a volta
+    `lap_id` ou, sem ela, o mais longo.
+    """
+    todas = extract_stint_laps(track, car, session_laps, library)
+
+    if not todas:
+        sid = session_laps[0].session_id if session_laps else "current"
         return _resultado_vazio(track, car, sid, cliff_threshold_pct,
                                 "Dados insuficientes para análise de stint.")
+
+    stints = split_stints(todas)
+    qual = _escolher_stint(stints, lap_id)
+    stint_laps = stints[qual]
+    sid = stint_laps[0].session_id
 
     warnings: List[str] = []
     primeira_volta = stint_laps[0].lap_number
@@ -284,6 +369,9 @@ def analyze_stint(track: str, car: str, session_laps: List[LapRecord],
     wear_idx = [float(i + 1) for i, l in enumerate(stint_laps) if l.wear_measured]
     wear_laps = [l for l in stint_laps if l.wear_measured]
 
+    # A inclinação fica com todas as casas: arredondá-la antes de dividir
+    # deslocava o cliff de um pneu que dura (0,0125%/volta virava 0,013).
+    # Arredonda-se só o que vai para a tela.
     wear_rates = [0.0] * 4
     intercepts_wear = [0.0] * 4
     r2_wear_overall = 0.0
@@ -293,7 +381,7 @@ def analyze_stint(track: str, car: str, session_laps: List[LapRecord],
         for wheel_idx in range(4):
             valores = [l.tyre_wear[wheel_idx] for l in wear_laps]
             slope, intercept, r2 = _linear_regression(wear_idx, valores)
-            taxas.append(round(slope, 3))
+            taxas.append(slope if abs(slope) >= WEAR_SLOPE_MIN else 0.0)
             inters.append(intercept)
             r2s.append(r2)
         if any(t < 0.0 for t in taxas):
@@ -373,6 +461,10 @@ def analyze_stint(track: str, car: str, session_laps: List[LapRecord],
 
     # 6. Texto de recomendação técnica
     rec_lines = []
+    if len(stints) > 1:
+        rec_lines.append(
+            f"• Stint {qual + 1} de {len(stints)}: as voltas antes e depois da parada "
+            f"não entram na conta.")
     if avg_fuel_burn > 0:
         rec_lines.append(
             f"• Consumo Médio: {avg_fuel_burn:.2f} L/volta | Autonomia estimada: ~{est_fuel_laps} voltas.")
@@ -402,7 +494,7 @@ def analyze_stint(track: str, car: str, session_laps: List[LapRecord],
         session_id=sid,
         total_laps_analyzed=len(stint_laps),
         laps_data=stint_laps,
-        wear_rates_per_lap=wear_rates,
+        wear_rates_per_lap=[round(r, 3) for r in wear_rates],
         avg_wear_rate_per_lap=round(avg_wear_rate, 3),
         r2_wear=round(r2_wear_overall, 3),
         base_lap_time_s=round(time_intercept, 3),
@@ -420,4 +512,6 @@ def analyze_stint(track: str, car: str, session_laps: List[LapRecord],
         recommended_pit_lap_absolute=absoluta(recommended),
         recommendation_text="\n".join(rec_lines),
         warnings=warnings,
+        stint_number=qual + 1,
+        stint_count=len(stints),
     )

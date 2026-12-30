@@ -204,6 +204,24 @@ def channel_row(name: str, value: str = "--", unit: str = "",
     return row, lbl_val
 
 
+def set_style(widget, qss: str) -> bool:
+    """
+    `setStyleSheet` só quando o estilo MUDA. Devolve se precisou aplicar.
+
+    O Qt não compara com o estilo atual: cada chamada refaz o parse do CSS e
+    repolariza o widget e os filhos. Pintar de verde o que já está verde, a
+    60 Hz em cinquenta rótulos, dava ~3.000 aplicações por segundo e sozinho
+    tomava boa parte do tempo da thread da interface.
+
+    A comparação é com o que o próprio widget guarda, e não com um cache à
+    parte: quem chamar `setStyleSheet` direto não deixa nada desatualizado.
+    """
+    if widget.styleSheet() == qss:
+        return False
+    widget.setStyleSheet(qss)
+    return True
+
+
 def separator() -> QFrame:
     """Linha divisória horizontal de 1 px."""
     line = QFrame()

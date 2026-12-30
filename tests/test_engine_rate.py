@@ -7,11 +7,11 @@ pedidos entregavam ~56 Hz de verdade (medido: 224 quadros em 3,98s). A
 correção — `_next_deadline()` — mira um instante-alvo ABSOLUTO, não um
 intervalo relativo ao fim do trabalho.
 
-Este arquivo testa só a MATEMÁTICA da compensação (`_next_deadline`), com um
-relógio falso — sem `time.sleep()`, sem `QThread`, sem tempo real. Nenhum
-outro teste da suíte depende de tempo de parede, e não é por acaso: um teste
-assim seria o primeiro capaz de falhar por a máquina estar ocupada, não por o
-código estar errado. A taxa REAL (60 Hz de verdade saindo da thread) foi
+As seções 1 a 5 testam só a MATEMÁTICA da compensação (`_next_deadline`), com
+um relógio falso — sem `time.sleep()`, sem `QThread`, sem tempo real. Um teste
+que medisse a taxa em tempo de parede seria o primeiro capaz de falhar por a
+máquina estar ocupada, não por o código estar errado. A seção 6 liga a thread
+de verdade, mas só para conferir como ela para. A taxa REAL (60 Hz de verdade saindo da thread) foi
 medida à mão durante o desenvolvimento; aqui se verifica a lógica que a
 produz, de um jeito que roda em milissegundos e nunca falha por sorte.
 
@@ -20,6 +20,8 @@ produz, de um jeito que roda em milissegundos e nunca falha por sorte.
 
 import os
 import sys
+import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -45,18 +47,20 @@ inicio = 1_000_000.0  # um "agora" qualquer, não precisa ser 0
 deadline = inicio
 agora = inicio
 maior_desvio = 0.0
+maior_erro_atraso = 0.0
 for k in range(1, 1001):
     deadline, atraso = _next_deadline(deadline, PERIODO, agora)
     esperado = inicio + k * PERIODO
     maior_desvio = max(maior_desvio, abs(deadline - esperado))
+    maior_erro_atraso = max(maior_erro_atraso, abs(atraso - PERIODO))
     agora = deadline  # dormiu exatamente o atraso pedido: chegou no alvo
 
 check("1000 quadros sem trabalho não derivam do agendado",
       maior_desvio < 1e-6,
       f"maior desvio acumulado: {maior_desvio:.2e}s")
 check("o atraso pedido é sempre ~1 período quando o ciclo é instantâneo",
-      True,  # decorre do teste acima: agora=deadline em toda iteração
-      "")
+      maior_erro_atraso < 1e-9,
+      f"maior erro do atraso: {maior_erro_atraso:.2e}s")
 
 # ---------------------------------------------------------------------------
 # 2. Trabalho constante MENOR que o período: cadência absoluta se mantém
@@ -127,6 +131,89 @@ casos = [
 nenhum_negativo = all(_next_deadline(pd, p, n)[1] >= 0.0 for pd, p, n in casos)
 check("atraso nunca é negativo, em nenhum dos casos de fronteira testados",
       nenhum_negativo)
+
+# ---------------------------------------------------------------------------
+# 6. Ciclo de vida da thread
+# ---------------------------------------------------------------------------
+# Aqui a thread roda de verdade, mas nada depende de quão rápido: o que se
+# verifica é a ORDEM dos acontecimentos, com um teto folgado só para o teste
+# não ficar pendurado se a parada quebrar.
+from PyQt5.QtCore import QCoreApplication
+
+from core.engine import TelemetryEngine
+from core.models import TelemetryState
+
+app = QCoreApplication.instance() or QCoreApplication([])
+
+
+class ProviderFalso:
+    def __init__(self, conecta=True):
+        self.conecta = conecta
+        self.fechado = 0
+        self.lidos = 0
+        self.chamado = threading.Event()
+
+    def connect(self):
+        self.chamado.set()
+        return self.conecta
+
+    def get_state(self):
+        self.lidos += 1
+        return TelemetryState(is_connected=True)
+
+    def close(self):
+        self.fechado += 1
+
+
+for ruim in (0, -60, None):
+    try:
+        TelemetryEngine(ProviderFalso(), hz=ruim)
+        ok = False
+    except ValueError:
+        ok = True
+    check(f"hz={ruim} é recusado na construção", ok)
+
+# Jogo fechado: a thread está na espera de 1 s entre tentativas de conexão
+prov = ProviderFalso(conecta=False)
+eng = TelemetryEngine(prov, hz=60)
+eng.start()
+prov.chamado.wait(10)
+t0 = time.perf_counter()
+eng.stop()
+parou_em = time.perf_counter() - t0
+check("stop() interrompe a espera de reconexão em vez de aguardá-la",
+      eng.isFinished() and parou_em < 0.8, f"parou em {parou_em * 1000:.0f} ms")
+check("o provider é fechado ao parar", prov.fechado == 1, f"{prov.fechado}x")
+
+# stop() antes de a thread arrancar: run() religava a flag e nunca mais parava
+prov = ProviderFalso()
+eng = TelemetryEngine(prov, hz=60)
+eng._stop_event.set()
+eng.run()       # na própria thread do teste: se ignorasse o pedido, travaria
+check("pedido de parada anterior ao run() não é desfeito",
+      prov.lidos == 0 and prov.fechado == 1, f"lidos={prov.lidos}")
+
+# Depois de parada, a engine precisa poder ser ligada outra vez
+prov.chamado.clear()
+eng.start()
+religou = prov.chamado.wait(10)
+eng.stop()
+check("start() depois de stop() religa a engine", religou and prov.fechado == 2)
+
+
+# Erro que escapa do laço: o provider é fechado do mesmo jeito
+class EngineQueQuebra(TelemetryEngine):
+    def _loop(self):
+        raise RuntimeError("proposital")
+
+
+prov = ProviderFalso()
+try:
+    EngineQueQuebra(prov).run()
+except RuntimeError:
+    pass
+check("o provider é fechado mesmo se o laço levantar exceção",
+      prov.fechado == 1)
 
 print()
 fails = [r for r in results if not r[1]]

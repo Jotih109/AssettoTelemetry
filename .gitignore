@@ -4,6 +4,13 @@ __pycache__/
 venv/
 .venv/
 
+# Ferramentas de teste, lint e empacotamento
+.pytest_cache/
+.ruff_cache/
+.coverage
+dist/
+build/
+
 # Dados gerados pelo app (ghosts, voltas salvas e exportações)
 telemetry_data/
 exportacoes/

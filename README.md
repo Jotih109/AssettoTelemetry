@@ -8,7 +8,7 @@
 
 ## 📖 Sobre o Projeto
 
-**ApexView** (AssettoCorsa-Telemetry) é uma ferramenta de telemetria e análise de desempenho em tempo real desenvolvida em **Python**, **PyQt5** e **PyQtGraph** para o **Assetto Corsa 1**. A aplicação acessa diretamente a **memória compartilhada** do jogo (`acpmf_physics`, `acpmf_graphics`, `acpmf_static`), processando telemetria a 60 Hz sem a necessidade de plugins externos ou configurações complexas de porta UDP.
+**ApexView** (AssettoCorsa-Telemetry) é uma ferramenta de telemetria e análise de desempenho em tempo real desenvolvida em **Python**, **PyQt5** e **PyQtGraph** para o **Assetto Corsa 1**. A aplicação acessa diretamente a **memória compartilhada** do jogo (`Local\acpmf_physics`, `Local\acpmf_graphics`, `Local\acpmf_static`), processando telemetria a 60 Hz sem a necessidade de plugins externos ou configurações complexas de porta UDP.
 
 > 💡 **Conexão Zero-Config:** Basta abrir o dashboard e entrar na pista. O sistema detecta automaticamente o jogo, conecta, sincroniza dados e reconecta se você reiniciar a sessão ou trocar de carro/pista.
 
@@ -25,14 +25,18 @@ Pode abrir o dashboard antes ou depois do jogo. Ele fica em `AGUARDANDO O ASSETT
 
 Sem o jogo instalado? `python ApexView.pyw --mock` roda com o simulador interno.  
 Quer analisar com ferramentas de engenharia de pista (MoTeC Studio)? `python ApexView_POS.pyw`.  
-Quer comparar voltas em mapa e gráficos? `python mapa.pyw`.
+Quer comparar voltas em mapa e gráficos? `python mapa.pyw`.  
+Quer escolher a voz do engenheiro de ouvido? `python ajustar_voz.pyw`.
 
-**Pré-requisitos:** Windows (a memória compartilhada é lida via Win32/`ctypes`), Python 3.8+, Assetto Corsa 1 (launcher original ou Content Manager).
+Os quatro também abrem com dois cliques. Sem console à vista, o que eles têm a dizer vai para `telemetry_data/logs/<app>.log`.
+
+**Pré-requisitos:** Windows (a memória compartilhada é lida via Win32/`ctypes`), Python 3.10+, Assetto Corsa 1 (launcher original ou Content Manager).
 
 | Pacote | Para quê |
 |---|---|
 | `PyQt5 >= 5.15.10` | interface |
 | `pyqtgraph >= 0.13.7` | gráficos |
+| `numpy >= 1.24` | contas do estúdio e do exportador MoTeC |
 | `pywin32 >= 306` | **opcional** — voz pelo SAPI do Windows. Sem ele o painel de texto do engenheiro funciona igual, só não fala. |
 | `kokoro-onnx` | **opcional** — voz neural em vez do SAPI. Veja [Voz neural](#-engenheiro-de-pista-análise-por-regras--voz). |
 
@@ -60,7 +64,7 @@ Quer comparar voltas em mapa e gráficos? `python mapa.pyw`.
 | [Onde ficam os dados](#-onde-ficam-os-dados) | o que cada arquivo em disco é |
 | [Preferências](#-preferências-persistentes-configjson) | todas as chaves do `config.json` |
 | [Como executar](#-como-executar) | modos, argumentos e variáveis |
-| [Testes](#-testes-automatizados) | 600+ verificações, um comando só |
+| [Testes](#-testes-automatizados) | 900+ verificações, um comando só |
 | [Solução de problemas](#-solução-de-problemas) | quando algo não aparece |
 | [O que ainda falta](#-o-que-ainda-falta--planejado) | roadmap honesto |
 
@@ -180,11 +184,11 @@ O engenheiro de pista dizia onde o tempo foi embora — mas só no fim da volta,
 
 | Quando | O que sai | Por quê ali |
 |---|---|---|
-| **~3 s antes da freada**, na reta | *"Ferradura chegando: atrasa a freada uns 10 metros"* | Chega com tempo de ser ouvida e executada |
+| **3 s ou mais antes da freada**, na reta | *"Ferradura chegando: atrasa a freada uns 10 metros"* | Chega com tempo de ser ouvida e executada |
 | **~25 m depois da saída** da curva | *"Perdeu 2 décimos ali, entrou devagar"* | A sensação ainda está fresca no volante |
 | **No fim da volta** | *"Tem 4 décimos na mesa: 3 na Ferradura, 1 no Pinheirinho"* | É o que o piloto leva para a volta seguinte |
 
-**O gatilho é por TEMPO até a freada, não por distância.** Saindo de uma curva lenta, 250 metros de sobra são sete segundos — o piloto ouve "Ferradura chegando", passa por outra curva e chega na Ferradura sem lembrar do recado. Medindo em segundos, a dica cai sempre no mesmo lugar da cabeça dele, seja numa reta longa ou saindo de segunda marcha (medido: 2,9 a 3,4 s entre 100 e 280 km/h).
+**O gatilho é por TEMPO até a freada, não por distância.** Saindo de uma curva lenta, 250 metros de sobra são sete segundos — o piloto ouve "Ferradura chegando", passa por outra curva e chega na Ferradura sem lembrar do recado. Medindo em segundos, a dica cai sempre no mesmo lugar da cabeça dele, seja numa reta longa ou saindo de segunda marcha. Três segundos é o piso: frase comprida sai mais cedo, para terminar antes da freada, e se já não dá tempo o coach fala a versão curta. A Curva 1 recebe a dica ainda na reta dos boxes, antes da linha.
 
 **Funciona já na segunda volta, sem referência externa nenhuma** — e na primeira, se você já andou nessa pista com esse carro antes. O alvo de cada curva é a **melhor passagem conhecida** naquele trecho: a melhor do próprio piloto ou, se a volta de referência for mais rápida ali, a dela. Comparar o piloto só com a própria melhor *volta* ensina consistência, não velocidade — se ele freia cedo na Ferradura em todas as voltas, a melhor volta dele também freia cedo e a comparação não acusa nada. Curva por curva, o melhor de cada uma somado é um alvo real: é assim que a telemetria de verdade acha tempo escondido.
 
@@ -195,7 +199,7 @@ O engenheiro de pista dizia onde o tempo foi embora — mas só no fim da volta,
 | **Coach do zero** (Treino 1) | média +0.000 — **não pode falar**: essa volta só serve para virar o alvo | +0.095 → fala |
 | **Coach com histórico** (Treino 2) | média **+0.129 → já fala** | +0.099 → fala |
 
-Sem isso, o coach chegava na primeira volta do Treino 2 sem saber nada — depois de um Treino 1 inteiro te observando — e gastava duas voltas reconstruindo o que já tinha aprendido na véspera. Quem já tinha voltas gravadas antes desta versão não fica de fora: na primeira vez o app varre as voltas mais rápidas do catálogo para montar o arquivo (~110 ms para cinco voltas, uma vez só). **Se o mapa de curvas mudar, o arquivo é descartado** — a curva 5 de um mapa detectado automaticamente pode virar a curva 4 no próximo, e cobrar a freada da curva errada é pior que não cobrar nada.
+Sem isso, o coach chegava na primeira volta do Treino 2 sem saber nada — depois de um Treino 1 inteiro te observando — e gastava duas voltas reconstruindo o que já tinha aprendido na véspera. Quem já tinha voltas gravadas antes desta versão não fica de fora: na primeira vez o app varre as voltas mais rápidas do catálogo para montar o arquivo (~110 ms para cinco voltas, uma vez só). **Se os LIMITES das curvas mudarem, o arquivo é descartado** (dar nome às curvas não conta) — a curva 5 de um mapa detectado automaticamente pode virar a curva 4 no próximo, e cobrar a freada da curva errada é pior que não cobrar nada.
 
 **Cada recado tem validade própria.** A fila de voz descartava só o que passasse de 15 s, o que serve para "asfalto esquentando" mas não para uma dica de curva: se a fila estivesse ocupada, *"Ferradura chegando: atrasa a freada"* podia ser falada dez segundos depois, já dentro de **outra** curva — mandando o piloto frear no lugar errado. Agora a dica declara que vale 3,5 s e o veredito 6 s. Recado crítico continua sem validade: bandeira preta nunca vence por idade.
 
@@ -253,7 +257,7 @@ No catálogo, cada sessão fica **agrupada e identificável**: a tela de anális
 - **Texto e voz:** painel com histórico colorido por severidade (crítico / atenção / info) e fala pelo SAPI do Windows. O botão **VOZ** desliga a fala sem apagar o texto.
 - **Escolha automática da melhor voz:** prioriza as vozes **OneCore** do Windows 10/11 (`Microsoft Daniel` / `Microsoft Maria`), muito mais naturais que as `... Desktop` do SAPI clássico — que são as únicas que o Windows enumera por padrão. A ordem de peso é: idioma (português na frente de tudo — voz inglesa lendo português fica incompreensível) → geração (OneCore ganha da Desktop, que é de 2010) → **gênero** (masculina, por padrão) → nome. Os pesos ficam em `voice_score`, em [core/voice.py](core/voice.py).
 - **Frase de spotter, não parágrafo:** o recado é a ORDEM (*"Tá travando a roda na freada da Curva 9. Chega mais suave"*); o porquê (*"freada além do limite"*) vai para o detalhe, que só aparece no painel. Recado que leva nove segundos não soa calmo, soa travado — ele pausa na pontuação e não termina — e ainda estoura a validade da fila de voz, que descarta o que passa de 15 s. Encurtar o texto cortou o tempo de fala pela metade (10,5 s → 5,4 s nos três recados mais longos).
-- **Ritmo um pouco acima do natural** (`voice_rate: 2`, `voice_pitch: 0`). Uma voz sintética em ritmo neutro não soa calma, soa arrastada: falta a entonação que num humano quebraria a monotonia. O tom fica neutro porque o ajuste existia para tirar o agudo de uma voz feminina — com a voz masculina o timbre já é grave, e cada efeito a mais é uma chance a mais de soar artificial.
+- **Ritmo um pouco acima do natural e tom mais grave** (`voice_rate: 3`, `voice_pitch: -5`). Uma voz sintética em ritmo neutro não soa calma, soa arrastada: falta a entonação que num humano quebraria a monotonia. O tom mais grave aproxima do rádio de box, ao preço de algum artefato (ver o comparador de tons abaixo): se a voz soar eletrônica para você, suba o tom para `0`.
 - **Ajuste de ouvido** (`python ajustar_voz.pyw`), em duas abas:
   - **VOZ** — sliders de ritmo, tom e volume, o seletor das vozes instaladas e os recados **de verdade** do engenheiro para ouvir. Cada frase aparece com o tempo que levou, e as longas vêm marcadas: metade da sensação de "voz travada" não é ritmo, é frase comprida. **Comparar ritmos** fala a mesma frase em `0 / +2 / +4`, e **Comparar tons** em `0 / -2 / -4`, em sequência.
 
@@ -261,9 +265,9 @@ No catálogo, cada sessão fica **agrupada e identificável**: a tela de anális
   - **MESA DE SOM** — um fader por assunto: dica antes da curva, veredito na saída, curvas no fim da volta, pedal/volante/marcha, ABS e tração, tempo e setor, carro e consumo, pista e clima, bandeiras. Cada canal tem **ouvir** (fala um exemplo no volume dele) e **mudo**. Presets prontos: *só o coach de curva* e *modo corrida*.
 
   **Salvar no config.json** grava voz + mesa. Timbre e o que interessa ouvir são gosto pessoal e mudam com o headset e com o tipo de sessão: nenhum padrão no código acerta para todo mundo.
-- **A mesa mexe só na VOZ.** Canal no zero cala a fala daquele assunto; o painel de texto continua mostrando tudo, sempre. Silenciar é escolher não ser interrompido, não escolher ficar sem o dado. O volume do canal MULTIPLICA o volume geral, então baixar o volume da sessão baixa tudo junto — e um canal audível nunca emudece por arredondamento, porque zero tem um significado só: "não fale".
+- **A mesa mexe só na VOZ.** Canal no zero cala a fala daquele assunto; o painel de texto continua mostrando tudo, sempre. Silenciar é escolher não ser interrompido, não escolher ficar sem o dado. Um canal mudo também não ocupa a vez de falar: com as bandeiras no zero, o recado seguinte da fila sai. O volume do canal MULTIPLICA o volume geral, então baixar o volume da sessão baixa tudo junto — e um canal audível nunca emudece por arredondamento, porque zero tem um significado só: "não fale".
 - **Recado novo nasce audível.** Uma regra que ninguém classificou cai num canal cheio em vez de ficar muda — o contrário seria um aviso que nunca fala e não deixa erro nenhum para investigar. Um teste lê as chaves direto do código-fonte e falha se alguma ficar sem canal.
-- **Você escolhe a voz:** `voice_name` no `config.json` aceita um pedaço do nome (`"Daniel"`, `"Maria"`) e vence a escolha automática. As vozes instaladas variam de máquina para máquina, então o app **lista no console** o que encontrou ao iniciar — é de lá que você tira o nome a usar.
+- **Você escolhe a voz:** `voice_name` no `config.json` aceita um pedaço do nome (`"Daniel"`, `"Maria"`) e vence a escolha automática. As vozes instaladas variam de máquina para máquina, então a lista delas está no seletor do `ajustar_voz.pyw` (e o app anota no log, `telemetry_data/logs/ApexView.log`, o que encontrou ao iniciar).
 - **Fila de voz com prioridade:** um recado **crítico** fura a fila e **corta a frase em andamento** — "bandeira preta" não espera o balanço da volta terminar. A fala é síncrona, então duas frases nunca se atropelam.
 - **Cada recado tem validade própria:** dica de curva vale 3,5 s, veredito de saída 6 s, recado de contexto ("asfalto esquentando") 15 s. Passado esse tempo na fila ele é descartado em vez de dito atrasado — uma dica de freada falada dez segundos depois chega em cima de OUTRA curva. Recado crítico não tem validade: bandeira preta nunca vence por idade.
 - **Voz neural opcional (Kokoro):** com `kokoro-onnx` instalado e o modelo v1.0 em `telemetry_data/models/`, a síntese passa a ser neural (voz masculina `pm_alex` por padrão), com cache de áudio em disco. É bem menos robótica que qualquer voz do Windows. Sem os arquivos — ou se a síntese falhar no meio da sessão — o SAPI assume sozinho.
@@ -284,7 +288,7 @@ No catálogo, cada sessão fica **agrupada e identificável**: a tela de anális
   | **Volante** | subesterço (volante travado com o carro sem virar), suavidade contra a referência — com elogio quando está melhor |
   | **Motor** | trocas cedo demais fora da faixa de potência, batidas no corte |
   | **Carro / pista** | pneu e freio quentes, pneus frios num recado só, dano (só quando **piora**), limitador ligado em pista, asfalto esfriando/esquentando, pista verde, vento forte |
-  | **Combustível** | autonomia vs. voltas restantes, consumo alto da volta contra a média |
+  | **Combustível** | autonomia contra as voltas que FALTAM da corrida, consumo alto da volta contra a média |
   | **Ritmo** | consistência entre as últimas voltas, dita só quando **muda** |
 
 - **Mede antes de opinar:** as medidas de pilotagem (sobreposição de pedais, suavidade de volante, pontos de troca, desvio de traçado) ficam em [core/driving_analysis.py](core/driving_analysis.py), separadas das regras. Toda medida devolve `None` quando o canal não existe — ghost antigo sem marcha ou sem coordenada faz o engenheiro se calar, não chutar.
@@ -299,7 +303,7 @@ No catálogo, cada sessão fica **agrupada e identificável**: a tela de anális
 - **Métricas por curva:**
   - **Ponto de Frenagem** — metro em que o freio sai de ~0% e passa de 10%.
   - **Velocidade Mínima ($V_{min}$)** — menor velocidade no ápice, e o delta contra a referência.
-  - **Ponto de Retomada** — metro em que o acelerador volta a 100%.
+  - **Ponto de Retomada** — metro em que o acelerador volta a fundo (relativo ao que o seu pedal alcança: um que só chega a 96% também conta).
   - **Delta da Curva ($\Delta t$)** — tempo ganho/perdido **só naquele trecho**, medido por interpolação de tempo nos limites da curva.
 - **Mapeamento por pista em JSON:** arquivos em `track_maps/`, com os limites em posição relativa (0.0–1.0) ou em metros. Veja `track_maps/README.md`.
 - **Fallback automático, em quatro passos:** pista sem mapeamento tem as curvas achadas pela Força G lateral.
@@ -346,14 +350,16 @@ python mapa.pyw
 
 - **Navegador do catálogo:** árvore Pista → Carro → Sessão → Volta, com o tempo, data e indicadores de cada volta.
 - **Comparação de até 4 voltas sobrepostas** (Ctrl+clique), cada uma com sua cor, em velocidade, acelerador, freio e volante — mais o **delta** de cada uma contra a primeira selecionada, interpolado por distância.
+  Voltas de **pistas diferentes** são avisadas na tela e ficam sem delta: o metro 800 de uma não é o da outra.
 - **Traçado no mapa** das voltas selecionadas e leitura dos valores sob o cursor, sincronizada entre todos os gráficos.
+- **Aba de stint:** degradação de pneu e ritmo, consumo e janela de box. Cada parada (volta de box, pneu novo ou reabastecimento) separa um stint; aparece o da volta marcada ou, sem marcação, o mais longo.
 - **Eixo X por distância ou por tempo.**
 - **Barra de Ações e Menu de Contexto:**
   - **`RELATÓRIO`:** abre o visualizador analítico completo de desempenho (pontos positivos, negativos, causas de tempo perdido e plano de ação).
   - **`MoTeC (.ld)`:** exporta a volta selecionada diretamente para o formato binário MoTeC i2 Pro com arquivo `.ldx` acompanhante.
   - **`CSV`:** exporta todos os canais e registros de amostragem da volta selecionada em planilha `.csv`.
   - **`📌 FIXAR`:** fixa com alfinete, blindando a volta contra a política de retenção e limpeza automática.
-  - **`APAGAR`:** remove permanentemente as voltas selecionadas do índice e do disco.
+  - **`APAGAR`:** remove permanentemente as voltas selecionadas do índice e do disco. Pergunta antes, listando quais são.
   - **`ATUALIZAR`:** recarrega a árvore de voltas a partir do sistema de arquivos.
 
 > Esta tela tinha um sistema de gravação só dela (`telemetry_sessions/`), com nomes de canal diferentes dos do dashboard — `x`/`z`/`throttle` em vez de `car_x`/`car_z`/`gas`. Na prática ela nunca conseguiria abrir uma volta gravada pelo app principal. Agora as duas leem o mesmo catálogo.
@@ -366,7 +372,7 @@ Estação de trabalho dedicada de engenharia de corrida real (**ApexView — MoT
 ```bash
 python ApexView_POS.pyw
 ```
-*(Também pode ser aberta diretamente a partir do `mapa.pyw` pelo botão **`⚡ ESTÚDIO PRO (MAIN2)`** ou do dashboard principal pelo botão **`TELEMETRIA (MAIN2)`**).*
+*(Também pode ser aberta diretamente a partir do `mapa.pyw` pelo botão **`⚡ ESTÚDIO PRO (PÓS)`** ou do dashboard principal pelo botão **`TELEMETRIA (PÓS)`**, que em janela estreita aparece só como **`PÓS`**).*
 
 #### 🚀 Recursos de Nível MoTeC i2 Pro / VRS / Popometer:
 
@@ -397,7 +403,7 @@ python ApexView_POS.pyw
    - Métricas calculadas automaticamente por setor de curva:
      - **Início da Frenagem:** metro exato do início da aplicação e velocidade de entrada (ex: `655 m (276 km/h)` ou `"Pleno / Sem freio"`).
      - **Velocidade Mínima no Ápice ($V_{\min}$):** velocidade no ápice dinâmico com precisão decimal.
-     - **Ponto de Retomada:** metro de retomada plena ou percentual do acelerador parcial (ex: `3216 m (100%)` ou `Parcial (64%)`).
+     - **Ponto de Retomada:** metro de retomada plena ou percentual do acelerador parcial (ex: `3216 m (100%)` ou `Parcial (64%)`), contando como 100% o máximo que o seu pedal alcança.
      - **Tempo de Trecho e Delta ($\Delta t$):** cronometragem da curva e ganho/perda em relação à volta de referência (verde/vermelho).
    - **Navegação Rápida:** clique em qualquer linha da tabela para teletransportar o cursor do replay diretamente para a aproximação da curva.
 
@@ -419,7 +425,7 @@ python ApexView_POS.pyw
    - Replay com controle de velocidade (0.25x a 2.0x), play/pause e busca por slider.
 
 8. **Modo Demonstração Instantâneo (Mock Demo):**
-   - O botão **`⚡ CARREGAR VOLTA DEMO (MOCK)`** gera imediatamente uma sessão realista com duas voltas sobrepostas em Interlagos com o Porsche 992 GT3 Cup para exploração completa das ferramentas mesmo sem o simulador aberto.
+   - O botão **`⚡ CARREGAR VOLTA DEMO (MOCK)`** gera imediatamente uma sessão realista com duas voltas sobrepostas em Interlagos com o Porsche 992 GT3 Cup para exploração completa das ferramentas mesmo sem o simulador aberto. A volta demo não está em disco, então os botões de exportar ficam desligados enquanto ela está aberta.
 
 ---
 
@@ -549,13 +555,16 @@ O **MoTeC i2 Pro** é o padrão definitivo da indústria para engenharia de dado
   | `RPM` | rpm | Rotações por minuto do motor |
   | `G_Lat` | g | Força G lateral (aceleração em curva) |
   | `G_Long` | g | Força G longitudinal (aceleração / frenagem) |
-  | `G_Vert` | g | Força G vertical (oscilação e compressão) |
-  | `SlipAngle` | deg | Ângulo de escorregamento do veículo |
-  | `WheelSpeed FL` | km/h | Velocidade da roda dianteira esquerda |
-  | `WheelSpeed FR` | km/h | Velocidade da roda dianteira direita |
-  | `WheelSpeed RL` | km/h | Velocidade da roda traseira esquerda |
-  | `WheelSpeed RR` | km/h | Velocidade da roda traseira direita |
-  | `Clutch` | % | Posição da embreagem |
+  | `ABS_Active` / `TC_Active` | % | Intervenção do ABS e do controle de tração |
+  | `Distance` | m | Distância percorrida na volta |
+  | `Lap_Time` | s | Tempo de volta |
+  | `Fuel_Level` | l | Combustível no tanque |
+  | `Tyre_Press_FL` … `_RR` | psi | Pressão de cada pneu |
+  | `Tyre_Temp_FL` … `_RR` | °C | Temperatura de cada pneu |
+  | `Tyre_Wear_FL` … `_RR` | % | Borracha restante de cada pneu (100 = novo) |
+  | `Car_X` / `Car_Z` | m | Posição do carro no mapa |
+
+  Combustível, pneus e posição só entram quando a volta os tem: canal que não foi medido fica de fora, em vez de sair constante. Volta gravada antes de esses canais existirem exporta sem eles.
 
 - **Metadados de Sessão Embutidos:**
   - Cabeçalho binário enriquecido com nome do piloto (`Driver`), carro (`Vehicle`), circuito (`Venue`) e data/hora oficial da sessão.
@@ -592,6 +601,9 @@ telemetry_data/
         └── laps/
             ├── 20260908-143512_L007.json.gz    uma volta, comprimida
             └── 20260908-143644_L008.json.gz    (~80 a 250 KB cada)
+
+telemetry_data/logs/                 <- o que cada app disse e os erros, um arquivo
+    ApexView.log, mapa.log, ...         por app, 1 MB cada e os 3 anteriores
 ```
 
 | Arquivo | Some se você apagar? |
@@ -600,6 +612,7 @@ telemetry_data/
 | `corner_bests.json` | **Não** — é refeito das voltas mais rápidas do catálogo (~110 ms). |
 | `ideal_lap_ghost.json.gz` | **Não** — volta a ser montado conforme você fecha setores. |
 | `laps/*.json.gz` | **Sim.** Essa é a telemetria de verdade. |
+| `logs/` | **Não** faz falta — só serve para descobrir o que deu errado. |
 
 Além disso, na raiz: `config.json` (preferências), `exportacoes/` (PNGs) e `track_maps/` (mapeamento das curvas — os manuais são versionados, os detectados terminam em `.auto.json`).
 
@@ -616,9 +629,9 @@ O arquivo nasce sozinho com os padrões, na raiz do app. Dá para editar à mão
 | `reference_kind` | `"auto"` | Referência selecionada: `auto`, `none`, `pb`, `session`, `ideal` ou `lap`. |
 | `reference_lap_id` | `""` | Com `reference_kind: "lap"`, qual volta do catálogo usar. |
 | `voice_enabled` | `true` | A voz do engenheiro começa ligada. |
-| `voice_name` | `""` | Pedaço do nome da voz do Windows a usar (`"Daniel"`, `"Maria"`). Vazio = escolha automática. As vozes disponíveis são listadas no console ao iniciar. |
-| `voice_rate` | `2` | Velocidade da fala, `-10` (lenta) a `+10` (rápida). Ajuste de ouvido com `python ajustar_voz.pyw`. |
-| `voice_pitch` | `0` | Tom da voz, `-10` (grave) a `+10` (agudo). |
+| `voice_name` | `""` | Pedaço do nome da voz do Windows a usar (`"Daniel"`, `"Maria"`). Vazio = escolha automática. As vozes disponíveis estão no seletor do `ajustar_voz.pyw`. |
+| `voice_rate` | `3` | Velocidade da fala, `-10` (lenta) a `+10` (rápida). Ajuste de ouvido com `python ajustar_voz.pyw`. |
+| `voice_pitch` | `-5` | Tom da voz, `-10` (grave) a `+10` (agudo). |
 | `voice_volume` | `100` | Volume da fala, 0 a 100. |
 | `voice_backend` | `"auto"` | `auto` (neural se houver, senão Windows), `kokoro` ou `sapi`. |
 | `voice_prefer_male` | `true` | Preferir voz masculina quando houver uma no idioma certo. |
@@ -632,7 +645,7 @@ O arquivo nasce sozinho com os padrões, na raiz do app. Dá para editar à mão
 | `retention.keep_best` | `30` | Quantas voltas mais rápidas guardar para sempre. |
 | `retention.keep_recent` | `200` | Quantas voltas recentes guardar (um fim de semana dá 40 a 60). |
 
-**Preferência ruim nunca derruba o app.** Arquivo corrompido, chave que não existe mais, número onde devia haver texto: cai no padrão, avisa no console e segue. É preferência, não dado.
+**Preferência ruim nunca derruba o app.** Arquivo corrompido, chave que não existe mais, número onde devia haver texto: cai no padrão, avisa no log e segue. É preferência, não dado.
 
 Duas coisas de propósito **não** estão aqui: o Personal Best e a volta ideal, que são do conjunto pista/carro e moram junto das voltas; e a melhor passagem por curva, que é aprendizado e mora em `corner_bests.json`.
 
@@ -650,6 +663,8 @@ AssettoCorsa-Telemetry/
 │   ├── live_coach.py       # Coach de curva: dica antes da freada, veredito na saída
 │   ├── corner_bests.py     # A melhor passagem de cada curva, guardada entre sessões
 │   ├── driving_analysis.py # Medidas de pilotagem: pedais, volante, marcha, traçado
+│   ├── sector_analysis.py  # Setores e mini-setores: limites, tempos e cores
+│   ├── stint_analysis.py   # Stint: degradação de pneu, consumo e janela de box
 │   ├── lap_report.py       # Motor analítico: diagnóstico causal, pontos fortes/fracos e relatórios (.md/.txt)
 │   ├── motec/              # Pacote exportador MoTeC i2 Pro (.ld binário e .ldx XML)
 │   │   ├── channel_mapping.py # Mapeamento e interpolação uniforme de canais a 60 Hz
@@ -662,6 +677,7 @@ AssettoCorsa-Telemetry/
 │   ├── session_manager.py  # Gerenciamento de voltas, setores, ghosts e consumo
 │   ├── lap_library.py      # Catálogo de voltas: índice leve, compressão, retenção
 │   ├── config.py           # Preferências do usuário (config.json)
+│   ├── logging_setup.py    # Log em arquivo e rede de segurança dos quatro apps
 │   └── paths.py            # Resolução de diretórios (script e .exe)
 ├── providers/
 │   ├── base.py             # Classe abstrata de provider
@@ -670,6 +686,8 @@ AssettoCorsa-Telemetry/
 ├── ui/
 │   ├── theme.py            # Design system, paleta de cores e fontes MoTeC i2
 │   ├── main_window.py      # Janela principal (pilha de gráficos, métricas e histórico)
+│   ├── telemetry_studio.py # Estúdio ponto a ponto (ApexView_POS.pyw)
+│   ├── lap_report_dialog.py # Janela do relatório de desempenho
 │   ├── sidebar_panel.py    # Coluna lateral esquerda (marcha, pedais, mapa, pneus)
 │   └── components.py       # Widgets modulares (Cards, CustomPlot, AssistLED, etc.)
 ├── tests/                  # Cada arquivo roda sozinho e imprime o placar
@@ -679,17 +697,27 @@ AssettoCorsa-Telemetry/
 │   ├── test_voice.pyw                 # Bancada de voz: ouvir cada aviso sem ir à pista
 │   ├── test_race_weekend.py           # * Fim de semana inteiro: T1, T2, T3, Q e corrida
 │   ├── test_advanced_features.py      # Pacote .apex, trail braking, ideal teórica e stint
+│   ├── test_ajustar_voz.py            # Janela de ajuste da voz, com motor de mentira
+│   ├── test_apexview_advanced.py      # Estúdio: dual overlay, delta contínuo, GG scatter
 │   ├── test_assettocorsa_provider.py  # Unidade do provider do AC (layout dos structs)
+│   ├── test_config.py                 # Preferências: valores inválidos e cópias
 │   ├── test_corner_analysis.py        # Análise curva a curva
 │   ├── test_corner_bests.py           # Aprendizado do coach entre sessões
 │   ├── test_driving_analysis.py       # Medidas de pilotagem
+│   ├── test_engine_rate.py            # Ritmo de 60 Hz e encerramento da engine
 │   ├── test_lap_library.py            # Catálogo: índice, compressão, retenção
+│   ├── test_lap_organization.py       # Árvore de voltas (dia, pista, carro, sessão)
 │   ├── test_lap_report.py             # Testes do motor de diagnóstico causal e relatórios
 │   ├── test_live_coach.py             # Disciplina do coach: quando fala e quando cala
+│   ├── test_logging_setup.py          # Log em arquivo e crash guard, inclusive no pythonw
+│   ├── test_main2_smoke.py            # Fumaça do estúdio (ApexView_POS.pyw)
 │   ├── test_mapa_smoke.py             # Fumaça da análise pós-sessão
 │   ├── test_motec_exporter.py         # Testes de exportação MoTeC binária (.ld) e marcas (.ldx)
 │   ├── test_race_engineer.py          # Regras do engenheiro de pista
+│   ├── test_sector_analysis.py        # Limites e tempos de setores e mini-setores
 │   ├── test_session_manager.py        # Persistência, ghosts, volta suja, troca de sessão
+│   ├── test_studio.py                 # Regressões do estúdio e das telas pós-sessão
+│   ├── test_ui_performance.py         # O caminho de 60 Hz não refaz trabalho à toa
 │   ├── test_ui_smoke.py               # Fumaça da interface gráfica
 │   ├── test_voice_mix.py              # Mesa de som (classificação de assuntos e faders)
 │   └── test_voice_queue.py            # Fila de voz (prioridade, preempção, validade)
@@ -734,6 +762,11 @@ Precedência: **argumento -> variável de ambiente -> `config.json`**.
 python mapa.pyw
 ```
 
+### Ajuste da voz
+```bash
+python ajustar_voz.pyw
+```
+
 ### Bancada de voz
 ```bash
 python tests/test_voice.pyw
@@ -745,7 +778,7 @@ Monta estados de telemetria e voltas sintéticas de verdade, passa pelo `RaceEng
 python tests/mock_game.py  # terminal A: escreve na memória compartilhada do Windows
 python ApexView.pyw     # terminal B: SEM --mock, para usar o provider de verdade
 ```
-O `--mock` troca o provider por um simulador interno; o `tests/mock_game.py` é diferente e vai mais fundo: ele grava nas estruturas nativas do AC (`Localcpmf_physics` e companhia), então o caminho exercitado é o **mesmo** que roda com o jogo aberto — leitura por `ctypes`, layout dos structs e tudo.
+O `--mock` troca o provider por um simulador interno; o `tests/mock_game.py` é diferente e vai mais fundo: ele grava nas estruturas nativas do AC (`Local\acpmf_physics` e companhia), então o caminho exercitado é o **mesmo** que roda com o jogo aberto — leitura por `ctypes`, layout dos structs e tudo.
 
 ### Executável standalone
 
@@ -766,7 +799,9 @@ roadmap no fim deste arquivo.
 | **AO VIVO / ANÁLISE** | Indica e alterna entre acompanhar o carro e congelar para analisar. |
 | **Barra de posição** (rodapé) | Arrastando, vira um scrubber: percorre a volta exibida com o cursor sincronizado nos quatro gráficos e no mapa. |
 | **CURVAS** | Sombreia os limites de cada curva nos gráficos, numerados no de velocidade. |
-| **EXPORTAR PNG** | Salva a tela de análise em `exportacoes/`. |
+| **EXPORTAR PNG** (ou **PNG**, em janela estreita) | Salva a tela de análise em `exportacoes/`. O próprio botão diz se salvou, e a dica dele mostra onde. |
+| **TELEMETRIA (PÓS)** (ou **PÓS**) | Abre a estação ponto a ponto com as voltas já gravadas. |
+| **Divisórias dos gráficos** | Arraste para dar mais altura a um deles; a proporção se mantém ao redimensionar a janela. |
 | **VOZ** (painel do engenheiro) | Desliga a fala **sem** apagar o texto do painel. |
 | **ANALISAR** | Roda o balanço da volta exibida na hora, em qualquer modo. |
 | **Modo** (painel do engenheiro) | Fim de volta / Ao vivo / Sob demanda. |
@@ -779,10 +814,18 @@ roadmap no fim deste arquivo.
 | **MoTeC (.ld)** | Exporta a volta selecionada para arquivo binário nativo MoTeC i2 Pro (`.ld` + `.ldx`). |
 | **CSV** | Exporta todos os pontos e canais da volta selecionada em formato de planilha `.csv`. |
 | **📌 FIXAR** | Protege a volta selecionada contra a política de retenção e limpeza automática. |
-| **APAGAR** | Remove a volta selecionada do catálogo e apaga o arquivo `.json.gz` do disco. |
+| **APAGAR** | Remove as voltas selecionadas do catálogo e do disco, depois de confirmar. |
 | **ATUALIZAR** | Recarrega e sincroniza a árvore de pistas, carros e sessões diretamente do disco. |
 | **Ctrl + Clique** | Seleciona até 4 voltas para sobreposição gráfica simultânea com curvas de delta. |
 | **Distância / Tempo** | Alterna o eixo horizontal entre metros percorridos e tempo decorrido. |
+
+### 🏁 Estação Ponto a Ponto (`ApexView_POS.pyw`)
+
+| Onde | O que faz |
+|---|---|
+| **Traçado** | Clique ou arraste para inspecionar um ponto; botão direito (ou do meio) arrasta o mapa; a roda dá zoom. |
+| **Gráficos** | Passe o mouse: o cursor, o mapa e o HUD acompanham. |
+| **Espaço** | Play / pause do replay. |
 
 ---
 
@@ -794,15 +837,18 @@ A suíte inteira, com um comando só:
 python run_tests.py              # tudo; sai com código 1 se algo falhar
 python run_tests.py -k corner    # só os arquivos cujo nome casa
 python run_tests.py -v           # mostra a saída completa de cada teste
+python run_tests.py -j 1         # um arquivo por vez (o padrão roda vários juntos)
 python run_tests.py --list       # lista o que seria rodado, sem rodar
 ```
 
 O runner executa cada arquivo num processo separado (assim uma janela Qt travada
 não contamina os seguintes), força o Qt em modo `offscreen` — roda em máquina sem
-monitor — e **soma os placares num código de saída**, que é o que um CI lê.
+monitor — e **soma os placares num código de saída**, que é o que um CI lê. Antes
+deles confere a sintaxe de todos os `.py` e `.pyw`, e depois confere que nenhum
+teste mexeu em `telemetry_data/`, `exportacoes/`, `track_maps/` ou `config.json`.
 
 Cada arquivo também roda sozinho e imprime o próprio placar (não precisa de
-pytest), o que é o caminho para depurar um teste específico. **600+ verificações**,
+pytest), o que é o caminho para depurar um teste específico. **900+ verificações**,
 todas passando:
 
 ```bash
@@ -810,6 +856,8 @@ python tests/test_race_weekend.py         # ⭐ o fim de semana inteiro, ponta a
 python tests/test_apexview_advanced.py    # 🚀 dual overlay, delta contínuo, GG scatter e tabela forense
 python tests/test_lap_organization.py     # 📅 organização da árvore (Dia/Pista/Carro/Sessão) e filtros
 python tests/test_main2_smoke.py          # smoke test do estúdio MoTeC (ApexView)
+python tests/test_studio.py               # regressões do estúdio e das telas pós-sessão
+python tests/test_ui_performance.py       # o caminho de 60 Hz não refaz trabalho à toa
 python tests/test_live_coach.py           # disciplina do coach: quando fala e quando cala
 python tests/test_corner_bests.py         # aprendizado do coach entre sessões
 python tests/test_lap_library.py          # catálogo: índice, compressão, retenção
@@ -822,6 +870,13 @@ python tests/test_assettocorsa_provider.py
 python tests/test_corner_analysis.py
 python tests/test_driving_analysis.py
 python tests/test_race_engineer.py
+python tests/test_sector_analysis.py
+python tests/test_advanced_features.py    # .apex, trail braking, ideal teórica e stint
+python tests/test_engine_rate.py
+python tests/test_config.py
+python tests/test_logging_setup.py        # log em arquivo e crash guard
+python tests/test_ajustar_voz.py
+python tests/test_voice_mix.py
 python tests/test_voice_queue.py
 ```
 
@@ -829,7 +884,7 @@ python tests/test_voice_queue.py
 > bancada de voz, que abre uma janela e fica esperando você clicar. Por isso o
 > runner só recolhe `.py` — um laço que rodasse os `.pyw` travaria para sempre.
 
-Os testes de interface precisam de `PyQt5` e `pyqtgraph`; os demais rodam só com a biblioteca padrão. **Nenhum deles toca nos seus dados:** todos gravam num diretório temporário e o `telemetry_data/` de verdade fica intocado.
+Os testes de interface precisam de `PyQt5` e `pyqtgraph`, e o do MoTeC de `numpy`; os demais rodam só com a biblioteca padrão. **Nenhum deles toca nos seus dados:** todos gravam num diretório temporário e o `telemetry_data/` de verdade fica intocado.
 
 ### 🗓️ O teste do fim de semana
 
@@ -844,14 +899,17 @@ Os testes de interface precisam de `PyQt5` e `pyqtgraph`; os demais rodam só co
 | **Domingo R** | 8 voltas com bandeira amarela, corte de pista, dano, penalidade, pneu superaquecido e última volta | O engenheiro avisa cada uma; volta suja **não** vira Personal Best; o coach quase cala a boca |
 | **Depois** | — | As 26 voltas no catálogo, agrupadas nas 5 sessões; qualquer uma reabre com a telemetria inteira; a tela pós-sessão monta a árvore; exportação CSV; a retenção não come o PB; 1,3 MB no total |
 
-O piloto sintético é parametrizável ([tests/weekend_sim.py](tests/weekend_sim.py)): dá para mandá-lo frear 24 metros cedo na Ferradura, chegar 7 km/h devagar no ápice do Pinheirinho e melhorar entre uma sessão e outra — que é como se testa um coach. O fim de semana inteiro roda em **~9 segundos**.
+O piloto sintético é parametrizável ([tests/weekend_sim.py](tests/weekend_sim.py)): dá para mandá-lo frear 24 metros cedo na Ferradura, chegar 7 km/h devagar no ápice do Pinheirinho e melhorar entre uma sessão e outra — que é como se testa um coach. O fim de semana inteiro roda em **~12 segundos**.
 
 ---
 
 ## 🩺 Solução de Problemas
 
+**Primeiro lugar para olhar:** `telemetry_data/logs/<app>.log`. É para lá que vão os avisos e os erros de cada app, inclusive quando ele é aberto com dois cliques e não tem console.
+
 | Sintoma | O que é |
 |---|---|
+| **Dois cliques e nada abre** | Costuma faltar um pacote: rode `pip install -r requirements.txt`. O app mostra uma caixa com o erro, e o log tem o resto. |
 | **Fica em `AGUARDANDO O ASSETTO CORSA`** | O app só conecta com o carro EM PISTA — no menu do jogo a memória compartilhada não está publicando. Entre numa sessão. |
 | **O delta fica em zero** | Não há referência utilizável ainda. O delta precisa de uma volta **inteira** (linha a linha) e **limpa**: volta de saída de box, volta cortando a pista e volta iniciada com o app já aberto no meio não servem. Feche uma volta boa e ele aparece. |
 | **A referência "Nenhuma" está selecionada** | Ela desativa o delta de propósito. Troque para "Automática". |

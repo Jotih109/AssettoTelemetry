@@ -28,14 +28,15 @@ from core.race_engineer import RaceEngineer
 from core.stint_analysis import analyze_stint, extract_stint_laps, _linear_regression
 
 
-def make_dummy_telemetry(num_samples: int = 100, wear_start: float = 98.0, wear_drop: float = 0.05):
+def make_dummy_telemetry(num_samples: int = 100, wear_start: float = 98.0, wear_drop: float = 0.05,
+                         fuel_start: float = 50.0):
     t = [i * 0.05 for i in range(num_samples)]
     d = [i * 10.0 for i in range(num_samples)]
     spd = [150.0 + (i % 20) for i in range(num_samples)]
     gas = [0.8 for _ in range(num_samples)]
     brk = [0.0 for _ in range(num_samples)]
     steer = [0.0 for _ in range(num_samples)]
-    fuel = [50.0 - (i * 0.02) for i in range(num_samples)]
+    fuel = [fuel_start - (i * 0.02) for i in range(num_samples)]
     wear_fl = [wear_start - (i * wear_drop) for i in range(num_samples)]
     return {
         "times": t,
@@ -362,7 +363,10 @@ class TestModule4StintAnalysis(unittest.TestCase):
             car = "Porsche Cup"
             recs = []
             for i in range(1, 5):
-                telem = make_dummy_telemetry(num_samples=60, wear_start=100.0 - i * 3.0, wear_drop=0.03)
+                # O tanque continua de onde a volta anterior parou: começar toda
+                # volta com 50 L é reabastecer a cada volta, ou seja, 4 stints.
+                telem = make_dummy_telemetry(num_samples=60, wear_start=100.0 - i * 3.0, wear_drop=0.03,
+                                             fuel_start=50.0 - 1.2 * i)
                 r = lib.save_lap(track, car, telemetry=telem, lap_time_str=f"1:{35+i}.000",
                                  sector_times_ms=[30000, 32000, 33000], lap_number=i, full_lap=True)
                 recs.append(r)
@@ -448,7 +452,8 @@ class TestModule4StintAnalysis(unittest.TestCase):
             track, car = "Monza", "Formula"
             recs = []
             for i in range(1, 6):
-                telem = make_dummy_telemetry(num_samples=60, wear_start=100.0, wear_drop=0.0)
+                telem = make_dummy_telemetry(num_samples=60, wear_start=100.0, wear_drop=0.0,
+                                             fuel_start=50.0 - 1.2 * i)
                 recs.append(lib.save_lap(track, car, telemetry=telem,
                                          lap_time_str=f"1:3{i}.000",
                                          sector_times_ms=[30000, 32000, 33000],
@@ -461,6 +466,118 @@ class TestModule4StintAnalysis(unittest.TestCase):
             self.assertTrue(any("desgaste mensurável" in w.lower() for w in res.warnings))
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+class TestStintSplit(unittest.TestCase):
+    """Uma parada no box separa dois stints: são duas retas, não uma."""
+
+    TRACK, CAR = "Interlagos", "Porsche Cup"
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.lib = LapLibrary(data_dir=self.temp_dir)
+        self.recs = []
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def volta(self, pneu, tanque, gasto=3.0, consumo=2.0, **kw):
+        """Grava uma volta que começa com `pneu` % e `tanque` litros."""
+        n = len(self.recs) + 1
+        telem = make_dummy_telemetry(num_samples=60)
+        for roda in ("fl", "fr", "rl", "rr"):
+            telem[f"tyre_wear_{roda}"] = [pneu - gasto * i / 59 for i in range(60)]
+        telem["fuel"] = [tanque - consumo * i / 59 for i in range(60)]
+        kw.setdefault("session_id", "S1")
+        rec = self.lib.save_lap(self.TRACK, self.CAR, telemetry=telem,
+                                lap_time_str=f"1:35.{n:03d}",
+                                sector_times_ms=[30000, 32000, 33000],
+                                lap_number=n, full_lap=True, **kw)
+        # Voltas gravadas no mesmo segundo: a ordem é a do número
+        rec.timestamp = f"2026-01-01T10:{n:02d}:00"
+        self.recs.append(rec)
+        return rec
+
+    def analisar(self, **kw):
+        return analyze_stint(self.TRACK, self.CAR, self.recs, self.lib, **kw)
+
+    def test_volta_de_box_separa(self):
+        for i in range(3):
+            self.volta(100 - 3 * i, 30 - 2 * i)
+        self.volta(91, 24, pit_lap=True)
+        # Drive-through: pneu e tanque seguem de onde estavam
+        for i in range(4):
+            self.volta(88 - 3 * i, 22 - 2 * i)
+        res = self.analisar()
+        self.assertEqual((res.stint_number, res.stint_count), (2, 2))
+        self.assertEqual([l.lap_number for l in res.laps_data], [5, 6, 7, 8])
+        self.assertIn("Stint 2 de 2", res.recommendation_text)
+
+    def test_troca_de_pneu_sem_volta_de_box_na_lista(self):
+        for i in range(5):
+            self.volta(100 - 3 * i, 40 - 2 * i)
+        for i in range(3):
+            self.volta(100 - 3 * i, 30 - 2 * i)
+        res = self.analisar()
+        self.assertEqual((res.stint_number, res.stint_count), (1, 2))
+        self.assertEqual(res.total_laps_analyzed, 5)
+        # A reta única por cima do salto daria muito menos que 3%/volta
+        for taxa in res.wear_rates_per_lap:
+            self.assertAlmostEqual(taxa, -3.0, places=2)
+        self.assertGreater(res.r2_wear, 0.99)
+        self.assertEqual(res.projected_cliff_lap, 20)       # (100 - 40) / 3
+
+    def test_reabastecimento_separa(self):
+        for i in range(3):
+            self.volta(100 - 3 * i, 12 - 2 * i)
+        for i in range(3):
+            self.volta(91 - 3 * i, 40 - 2 * i)
+        self.assertEqual(self.analisar().stint_count, 2)
+        # Empate no tamanho: o mais recente, com o tanque dele
+        self.assertEqual(self.analisar().stint_number, 2)
+        self.assertEqual(self.analisar().initial_fuel, 40.0)
+
+    def test_volta_marcada_escolhe_o_stint(self):
+        for i in range(3):
+            self.volta(100 - 3 * i, 40 - 2 * i)
+        for i in range(5):
+            self.volta(100 - 3 * i, 34 - 2 * i)
+        self.assertEqual(self.analisar().stint_number, 2)
+        res = self.analisar(lap_id=self.recs[1].lap_id)
+        self.assertEqual(res.stint_number, 1)
+        self.assertEqual([l.lap_number for l in res.laps_data], [1, 2, 3])
+
+    def test_sessoes_diferentes_nao_se_misturam(self):
+        for sessao in ("S1", "S2"):
+            for i in range(3):
+                # Gasto pequeno: o salto de volta aos 100% não chega a 1 ponto
+                self.volta(100 - 0.2 * i, 30, gasto=0.2, consumo=0.0,
+                           session_id=sessao)
+        res = self.analisar()
+        self.assertEqual((res.stint_count, res.session_id), (2, "S2"))
+
+    def test_stint_normal_e_um_so(self):
+        for i in range(6):
+            self.volta(100 - 3 * i, 40 - 2 * i)
+        res = self.analisar()
+        self.assertEqual((res.stint_number, res.stint_count), (1, 1))
+        self.assertNotIn("Stint 1 de 1", res.recommendation_text)
+
+    def test_cliff_usa_a_inclinacao_inteira(self):
+        for i in range(6):
+            self.volta(100 - 0.0125 * i, 40, gasto=0.0125, consumo=0.0)
+        res = self.analisar()
+        self.assertAlmostEqual(res.projected_cliff_lap, 4800, delta=100)
+
+    def test_lote_nao_expulsa_a_volta_aberta(self):
+        for i in range(self.lib.CACHE_SIZE + 4):
+            self.volta(100 - i, 60 - i, gasto=1.0, consumo=1.0)
+        self.lib._telemetry_cache.clear()
+        aberta = self.lib.load_telemetry(self.TRACK, self.CAR, self.recs[0])
+        self.analisar()
+        self.assertEqual(len(self.lib._telemetry_cache), 1)
+        self.assertIs(self.lib.load_telemetry(self.TRACK, self.CAR, self.recs[0]),
+                      aberta)
 
 
 if __name__ == "__main__":

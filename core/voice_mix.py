@@ -179,13 +179,14 @@ class VoiceMix:
 
         O canal MULTIPLICA o volume geral em vez de substituí-lo: baixar o
         volume da sessão inteira tem de baixar tudo, e um canal a 50% continua
-        sendo "metade do que estiver valendo".
+        sendo "metade do que estiver valendo". E volume geral no zero é mudo,
+        como o canal no zero: não é um sussurro a 1%.
         """
         canal = channel_for(advice_key)
         nivel = self.level(canal.id)
-        if nivel <= VOLUME_MIN:
-            return None
         mestre = max(VOLUME_MIN, min(VOLUME_MAX, int(master)))
+        if nivel <= VOLUME_MIN or mestre <= VOLUME_MIN:
+            return None
         return max(1, round(mestre * nivel / 100.0))
 
     # -- disco -------------------------------------------------------------
@@ -201,6 +202,12 @@ class VoiceMix:
         if not isinstance(data, dict):
             return mix
         for cid, valor in data.items():
-            if cid in _BY_ID:
+            if cid not in _BY_ID or isinstance(valor, bool):
+                continue
+            try:
                 mix.set_level(cid, valor)
+            except (TypeError, ValueError, OverflowError):
+                # Um canal ilegível fica no volume cheio; os outros não podem
+                # se perder por causa dele.
+                continue
         return mix

@@ -24,7 +24,7 @@ antigo nem gravou.
 import bisect
 import dataclasses
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 # ---------------------------------------------------------------------------
 # Limiares das medidas
@@ -39,6 +39,11 @@ MIN_SAMPLES = 30
 BRAKE_STEP = 0.12
 #: Freadas mínimas na volta para a medida de degrau valer alguma coisa.
 MIN_BRAKE_ZONES = 4
+#: Pressão que o pedal precisa ter alcançado para haver o que soltar...
+RELEASE_MIN_PEAK = 0.25
+#: ...e quanto ele precisa descer desse pico para o piloto estar soltando.
+#: Menos que isto é a oscilação de quem ainda está pisando.
+RELEASE_MIN_DROP = 0.05
 #: Pressão a partir da qual a freada é "de verdade" (0..1).
 BRAKE_HARD = 0.50
 #: Sair da freada forte para o pedal solto em menos que isto é largar de uma
@@ -47,12 +52,28 @@ BRAKE_HARD = 0.50
 ABRUPT_RELEASE_S = 0.15
 #: Abaixo disto o carro está parado o bastante para os canais não dizerem nada.
 MIN_SPEED_KMH = 40.0
-#: Volante acima desta fração do máximo da volta = "muito volante".
+#: Volante acima desta fração do que a volta usa = "muito volante".
 STEER_HIGH_FRACTION = 0.6
-#: G lateral abaixo desta fração do máximo = "o carro não está virando".
+#: G lateral abaixo desta fração do que o carro faz NAQUELA velocidade = "o
+#: carro não está virando".
 GLAT_LOW_FRACTION = 0.55
+#: "O que a volta usa" é este percentil, não o máximo: uma batida na zebra ou
+#: o contravolante de uma rodada valem uma amostra, e mandavam na régua.
+ROBUST_PERCENTILE = 0.98
+#: Largura das faixas de velocidade em que o G é comparado (km/h).
+SPEED_BAND_KMH = 25.0
+#: Por mais devagar que a curva seja, o carro devia fazer pelo menos esta
+#: fração do G da volta: abaixo disso o que falta não é asa, é aderência.
+GLAT_SLOW_FLOOR = 0.6
+#: Até onde, depois da curva, um corte de tração ainda é da saída dela (m).
+TC_EXIT_M = 300.0
+#: Subida de giro que caracteriza um golpe de acelerador (rpm).
+BLIP_MIN_RPM = 200.0
 #: Fração do RPM máximo abaixo da qual a troca foi cedo demais.
 EARLY_SHIFT_FRACTION = 0.90
+#: Só com o pé embaixo a troca é uma escolha de giro. Subir de marcha com meio
+#: acelerador, no meio da curva, é técnica para acalmar o carro.
+SHIFT_MIN_GAS = 0.75
 #: Fração do RPM máximo a partir da qual está batendo no corte.
 LIMITER_FRACTION = 0.985
 
@@ -66,8 +87,14 @@ def _floats(seq) -> List[float]:
     velocidade), e remover um buraco deslocaria todo o resto do canal — um
     erro silencioso e muito pior que um zero isolado.
     """
+    if not seq:
+        return []
+    try:
+        return list(map(float, seq))    # o caso de sempre: canal limpo
+    except (TypeError, ValueError):
+        pass
     out = []
-    for v in (seq or []):
+    for v in seq:
         try:
             out.append(float(v))
         except (TypeError, ValueError):
@@ -78,6 +105,14 @@ def _floats(seq) -> List[float]:
 def _mean(values) -> Optional[float]:
     values = list(values)
     return sum(values) / len(values) if values else None
+
+
+def _percentile(values, fraction: float) -> float:
+    """Valor abaixo do qual está `fraction` da lista (0.0 se vazia)."""
+    ordenado = sorted(values)
+    if not ordenado:
+        return 0.0
+    return ordenado[min(len(ordenado) - 1, int(fraction * len(ordenado)))]
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +243,10 @@ def detect_punta_tacos(ch: LapChannels) -> List[BlipEvent]:
       3. Há evidência de redução de marcha:
          - Redução no canal de marcha (gear diminui), OU
          - Acionamento da embreagem (clutch > 0.15) durante o pulso, OU
-         - Salto de RPM (rpm sobe >= 200 rpm) enquanto o carro desacelera ou mantém velocidade.
+         - Salto de RPM (rpm SOBE >= 200 rpm a partir do começo do pulso)
+           enquanto o carro desacelera ou mantém velocidade. Só a subida conta:
+           numa freada o giro cai o tempo todo, e medir a diferença entre o
+           maior e o menor fazia qualquer pé preso passar por punta-taco.
     """
     if not ch.has("gas", "brake"):
         return []
@@ -278,14 +316,12 @@ def detect_punta_tacos(ch: LapChannels) -> List[BlipEvent]:
         # Verifica pulso de RPM enquanto desacelera
         rpm_spike = 0.0
         if ch.rpm and len(ch.rpm) > end_i:
-            r_win = ch.rpm[start_i:end_i + 1]
-            if r_win:
-                rpm_spike = max(r_win) - min(r_win)
+            rpm_spike = max(ch.rpm[start_i:end_i + 1]) - ch.rpm[start_i]
 
         v_start = ch.speed[start_i] if start_i < len(ch.speed) else 0.0
         v_end = ch.speed[end_i] if end_i < len(ch.speed) else 0.0
         decelerando = (v_end <= v_start + 8.0)
-        is_rpm_blip = (rpm_spike >= 200.0 and decelerando)
+        is_rpm_blip = (rpm_spike >= BLIP_MIN_RPM and decelerando)
 
         if not (has_downshift or has_clutch or is_rpm_blip):
             continue
@@ -319,14 +355,20 @@ def detect_punta_tacos(ch: LapChannels) -> List[BlipEvent]:
     return blips
 
 
-def punta_taco_analysis(ch: LapChannels) -> PuntaTacoReport:
+def punta_taco_analysis(ch: LapChannels,
+                        blips: Optional[List[BlipEvent]] = None) -> PuntaTacoReport:
     """
     Balanço completo da técnica de punta-taco / rev-matching na volta.
+
+    `blips` é o resultado de `detect_punta_tacos`, para quem já o tem: achar
+    os golpes varre a volta inteira, e o balanço do fim da volta pede a mesma
+    lista em quatro lugares.
     """
     if not ch.has("brake"):
         return PuntaTacoReport()
 
-    blips = detect_punta_tacos(ch)
+    if blips is None:
+        blips = detect_punta_tacos(ch)
 
     total_downshifts = 0
     if len(ch.gear) >= 2:
@@ -364,7 +406,9 @@ def punta_taco_analysis(ch: LapChannels) -> PuntaTacoReport:
     )
 
 
-def unwanted_brake_throttle_overlap(ch: LapChannels) -> Optional[float]:
+def unwanted_brake_throttle_overlap(
+        ch: LapChannels,
+        blips: Optional[List[BlipEvent]] = None) -> Optional[float]:
     """
     Fração das amostras de frenagem com acelerador acionado FORA de punta-taco.
 
@@ -376,7 +420,8 @@ def unwanted_brake_throttle_overlap(ch: LapChannels) -> Optional[float]:
     freando = [i for i, b in enumerate(ch.brake) if b > PEDAL_ON]
     if len(freando) < MIN_SAMPLES:
         return None
-    blips = detect_punta_tacos(ch)
+    if blips is None:
+        blips = detect_punta_tacos(ch)
     if not blips:
         return brake_throttle_overlap(ch)
     blip_indices = {i for b in blips for i in range(b.start_idx, b.end_idx + 1)}
@@ -497,7 +542,8 @@ class BrakeZone:
         return self.end_m
 
 
-def brake_zones(ch: LapChannels) -> List[BrakeZone]:
+def brake_zones(ch: LapChannels,
+                blips: Optional[List[BlipEvent]] = None) -> List[BrakeZone]:
     """
     Separa a volta em freadas e mede cada uma delas isoladamente.
 
@@ -508,11 +554,16 @@ def brake_zones(ch: LapChannels) -> List[BrakeZone]:
     É a base de toda a localização dos recados: cada zona carrega a sua
     metragem, e `core/corner_analysis.corner_at` traduz metragem em nome de
     curva.
+
+    Repisar é voltar a pisar DEPOIS de começar a soltar, e só começou a soltar
+    quem já tinha chegado a uma pressão de verdade e desceu dela. Contar
+    qualquer respiro da pressão acusava de repisada quem freava progressivo.
     """
     if not ch.brake or not ch.distance:
         return []
 
-    blips = detect_punta_tacos(ch)
+    if blips is None:
+        blips = detect_punta_tacos(ch)
     blip_indices = {idx for b in blips for idx in range(b.start_idx, b.end_idx + 1)}
 
     tem_tempo = bool(ch.times)
@@ -548,11 +599,14 @@ def brake_zones(ch: LapChannels) -> List[BrakeZone]:
 
         if zona is None:
             zona = BrakeZone(start_m=metro(i))
+        elif not soltando:
+            if (zona.peak_brake >= RELEASE_MIN_PEAK
+                    and valor <= zona.peak_brake - RELEASE_MIN_DROP):
+                soltando = True
+                minimo = valor
+        elif valor < minimo:
             minimo = valor
-        elif valor < minimo - 0.01:
-            soltando = True
-            minimo = valor
-        elif soltando and valor > minimo + BRAKE_STEP:
+        elif valor > minimo + BRAKE_STEP:
             # A profundidade é quanto o pedal SUBIU de volta a partir do
             # ponto mais aliviado. Guarda a maior repisada da freada.
             zona.jitter = True
@@ -622,7 +676,9 @@ def worst_zone(zones: List[BrakeZone], attr: str) -> Optional[BrakeZone]:
     return ordenadas[0] if ordenadas else None
 
 
-def brake_release_report(ch: LapChannels) -> Optional[BrakeReport]:
+def brake_release_report(
+        ch: LapChannels,
+        zonas: Optional[List[BrakeZone]] = None) -> Optional[BrakeReport]:
     """
     Como cada freada da volta terminou: com repisada, largada de uma vez, ou
     aliviada progressivamente (que é o certo).
@@ -645,7 +701,8 @@ def brake_release_report(ch: LapChannels) -> Optional[BrakeReport]:
     if not ch.has("brake"):
         return None
 
-    zonas = brake_zones(ch)
+    if zonas is None:
+        zonas = brake_zones(ch)
     mede_soltura = ch.has("times")
     rep = BrakeReport(abrupt_zones=0 if mede_soltura else None)
     rep.zones = len(zonas)
@@ -696,27 +753,58 @@ def steering_rate(ch: LapChannels) -> Optional[float]:
     return _mean(taxas)
 
 
+def _understeer_reference(ch: LapChannels):
+    """
+    A régua do subesterço nesta volta: `(volante, {faixa de velocidade: G})`.
+
+    O G que o carro consegue fazer depende da velocidade: com asa, a curva de
+    alta faz o dobro do grampo. Medido contra o maior G da volta, todo grampo
+    de um carro de downforce aparecia como subesterço. Cada faixa é medida
+    contra ela mesma, com o piso de GLAT_SLOW_FLOOR para uma curva feita
+    inteira escorregando não virar a própria referência.
+    """
+    if not ch.has("steer", "g_lat", "speed"):
+        return None
+    andando = [(abs(s), abs(g), v)
+               for s, g, v in zip(ch.steer, ch.g_lat, ch.speed)
+               if v >= MIN_SPEED_KMH]
+    steer_ref = _percentile((s for s, _, _ in andando), ROBUST_PERCENTILE)
+    glat_ref = _percentile((g for _, g, _ in andando), ROBUST_PERCENTILE)
+    if steer_ref <= 0 or glat_ref <= 0:
+        return None
+    por_faixa: Dict[int, List[float]] = {}
+    for _, g, v in andando:
+        por_faixa.setdefault(int(v // SPEED_BAND_KMH), []).append(g)
+    piso = glat_ref * GLAT_SLOW_FLOOR
+    faixas = {
+        faixa: (max(piso, _percentile(gs, ROBUST_PERCENTILE))
+                if len(gs) >= MIN_SAMPLES else glat_ref)
+        for faixa, gs in por_faixa.items()}
+    return steer_ref, faixas
+
+
 def understeer_fraction(ch: LapChannels, i0: int = 0,
                         i1: Optional[int] = None,
-                        min_samples: int = None) -> Optional[float]:
+                        min_samples: int = None,
+                        reference=None) -> Optional[float]:
     """
     Fração das amostras com MUITO volante e POUCO G lateral.
 
     É a assinatura do subesterço visto de fora: o piloto vira mais, o carro não
-    vira mais. Comparar com o máximo da própria volta deixa a medida
+    vira mais. Comparar com o que a própria volta mostra deixa a medida
     independente do carro e da pista.
 
     `i0`/`i1` limitam a medida a um trecho — é assim que se mede curva por
-    curva. Os máximos de referência continuam sendo os da VOLTA INTEIRA, de
-    propósito: dentro de uma curva só, o maior volante e o maior G são os
-    daquela curva, e a fração daria alta em toda curva da pista.
+    curva. A régua continua sendo a da VOLTA INTEIRA (`_understeer_reference`,
+    que `reference` evita recalcular), de propósito: dentro de uma curva só, o
+    maior volante e o maior G são os daquela curva, e a fração daria alta em
+    toda curva da pista.
     """
-    if not ch.has("steer", "g_lat", "speed"):
+    if reference is None:
+        reference = _understeer_reference(ch)
+    if reference is None:
         return None
-    steer_max = max((abs(s) for s in ch.steer), default=0.0)
-    glat_max = max((abs(g) for g in ch.g_lat), default=0.0)
-    if steer_max <= 0 or glat_max <= 0:
-        return None
+    steer_ref, glat_por_faixa = reference
 
     n = min(len(ch.steer), len(ch.g_lat), len(ch.speed))
     fim = n if i1 is None else min(n, i1)
@@ -726,10 +814,11 @@ def understeer_fraction(ch: LapChannels, i0: int = 0,
     for i in range(inicio, fim):
         if ch.speed[i] < MIN_SPEED_KMH:
             continue
-        if abs(ch.steer[i]) < steer_max * STEER_HIGH_FRACTION:
+        if abs(ch.steer[i]) < steer_ref * STEER_HIGH_FRACTION:
             continue
         virando += 1
-        if abs(ch.g_lat[i]) < glat_max * GLAT_LOW_FRACTION:
+        glat_ref = glat_por_faixa[int(ch.speed[i] // SPEED_BAND_KMH)]
+        if abs(ch.g_lat[i]) < glat_ref * GLAT_LOW_FRACTION:
             travado += 1
     minimo = MIN_SAMPLES // 2 if min_samples is None else min_samples
     if virando < minimo:
@@ -752,17 +841,51 @@ def worst_understeer_corner(ch: LapChannels, corners, track_length: float):
     """
     if not corners or track_length <= 0 or not ch.distance:
         return None, None
+    reference = _understeer_reference(ch)
+    if reference is None:
+        return None, None
     pior, pior_frac = None, None
     for corner in corners:
         i0, i1 = ch.corner_window(corner, track_length)
         if i1 - i0 < 5:
             continue
-        frac = understeer_fraction(ch, i0, i1, min_samples=8)
+        frac = understeer_fraction(ch, i0, i1, min_samples=8,
+                                   reference=reference)
         if frac is None:
             continue
         if pior_frac is None or frac > pior_frac:
             pior, pior_frac = corner, frac
     return pior, pior_frac
+
+
+def worst_tc_corner(ch: LapChannels, corners, track_length: float,
+                    threshold: float):
+    """
+    A curva em que o controle de tração mais cortou, e em quantas amostras.
+
+    Devolve `(corner, amostras)` ou `(None, 0)`. Cada corte é da última curva
+    cujo início ficou para trás: a tração some abrindo o gás do ápice em
+    diante, e boa parte disso já é reta. Perguntar "que curva está perto"
+    daria a resposta errada — a mais próxima costuma ser a SEGUINTE. Longe
+    demais do fim da curva o corte não é mais da saída dela (uma lombada no
+    fim da reta) e não conta para ninguém.
+    """
+    if not corners or track_length <= 0 or not ch.distance:
+        return None, 0
+    inicios = [c.start_m(track_length) for c in corners]
+    contagem = [0] * len(corners)
+    for metros, corte in zip(ch.distance, ch.tc_intervention):
+        if corte < threshold:
+            continue
+        # -1 (antes da primeira curva) cai na última: a pista é um círculo
+        k = bisect.bisect_right(inicios, metros) - 1
+        if (metros - corners[k].end_m(track_length)) % track_length <= TC_EXIT_M \
+                or metros <= corners[k].end_m(track_length):
+            contagem[k] += 1
+    maior = max(contagem)
+    if maior == 0:
+        return None, 0
+    return corners[contagem.index(maior)], maior
 
 
 # ---------------------------------------------------------------------------
@@ -793,17 +916,24 @@ def shift_report(ch: LapChannels, max_rpm: float) -> Optional[ShiftReport]:
 
     `max_rpm` vem do bloco estático do carro — sem ele não há como saber se
     7.000 giros é cedo ou tarde.
+
+    Só entram as trocas entre marchas engatadas e com o pé embaixo: engatar a
+    primeira na saída do box e subir uma marcha a meio gás na curva não dizem
+    nada sobre onde o piloto troca na reta.
     """
     if not ch.has("rpm", "gear") or not max_rpm or max_rpm <= 0:
         return None
 
     rep = ShiftReport(max_rpm=max_rpm)
     n = min(len(ch.rpm), len(ch.gear))
+    tem_gas = ch.has("gas")
     for i in range(1, n):
         if ch.rpm[i] >= max_rpm * LIMITER_FRACTION:
             rep.on_limiter += 1
-        if ch.gear[i] <= ch.gear[i - 1] or ch.gear[i] < 2:
+        if ch.gear[i] <= ch.gear[i - 1] or ch.gear[i - 1] < 2:
             continue                            # não é subida de marcha
+        if tem_gas and i - 1 < len(ch.gas) and ch.gas[i - 1] <= SHIFT_MIN_GAS:
+            continue
         rep.upshifts += 1
         # O RPM da troca é o do quadro ANTERIOR: no quadro da troca ele já caiu.
         rpm_troca = ch.rpm[i - 1]

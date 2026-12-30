@@ -11,16 +11,25 @@ Coberto aqui:
   * validade: recado velho não é falado atrasado (mas crítico nunca vence)
   * repetição: a mesma frase não entra duas vezes
   * pontuação das vozes do Windows
+  * volume aplicado uma vez só, e mudo que corta na hora
+  * o Kokoro obedece aos mesmos ajustes do SAPI
 
     python tests/test_voice_queue.py
 """
 
+import contextlib
+import io
 import os
+import shutil
 import sys
+import tempfile
+import threading
+import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import core.voice as voz
 from core.voice import (
     MAX_AGE_S, PRIORITY_CRITICAL, PRIORITY_LOW, PRIORITY_NORMAL, VoiceEngine,
     _SpeechQueue,
@@ -255,7 +264,234 @@ def test_promocao_atualiza_a_validade():
     return "promoção traz a validade nova junto"
 
 
+# ---------------------------------------------------------------------------
+# Volume, mudo e ocioso — com backends de mentira, sem tocar a placa de som
+# ---------------------------------------------------------------------------
+
+class _VozFalsa:
+    """O `SAPI.SpVoice` que só anota o que lhe pedem."""
+
+    def __init__(self, falha=0):
+        self.Volume = 100
+        self.ditos = []
+        self.falha = falha
+
+    def Speak(self, texto, flags=0):
+        if self.falha:
+            self.falha -= 1
+            raise RuntimeError("COM")
+        self.ditos.append((texto, flags, self.Volume))
+
+    def WaitUntilDone(self, _ms):
+        return True
+
+
+def _sapi(volume=100, pitch=0, falha=0):
+    b = voz.SapiBackend(volume=volume, pitch=pitch)
+    b._voice, b.available = _VozFalsa(falha), True
+    return b
+
+
+def test_sapi_aplica_o_volume_uma_vez():
+    """
+    O Windows multiplica o volume da voz pelo da marcação: com 50 nos dois,
+    a frase saía a 25%.
+    """
+    nunca = lambda: False
+    b = _sapi(volume=50)
+    b.speak("oi", nunca)
+    b.speak("oi", nunca, volume=20)
+    b.speak("oi", nunca, volume=100)
+    (t1, _, v1), (t2, _, v2), (t3, f3, v3) = b._voice.ditos
+    assert v1 == v2 == v3 == 100, "o volume geral voltou a entrar na conta"
+    assert '<volume level="50"/>' in t1 and '<volume level="20"/>' in t2
+    assert t3 == "oi" and not f3 & b._IS_XML, "sem ajuste não precisa de XML"
+    # A última tentativa, sem marcação, leva o volume na própria voz
+    b = _sapi(volume=30, falha=1)
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert b.speak("oi", nunca)
+    assert b._voice.ditos == [("oi", 0, 30)] and b._voice.Volume == 100
+    return "50 é 50, e não 25"
+
+
+class _BackendLento:
+    """Fala por 5 s, a menos que mandem parar."""
+    name = description = "lento"
+    installed = ()
+
+    def __init__(self):
+        self.available = True
+        self.falando = threading.Event()
+        self.cortado = None
+
+    def start(self):
+        return True
+
+    def shutdown(self):
+        pass
+
+    def speak(self, texto, should_stop, volume=None):
+        self.falando.set()
+        fim = time.monotonic() + 5.0
+        while time.monotonic() < fim:
+            if should_stop():
+                self.cortado = texto
+                return True
+            time.sleep(0.005)
+        self.cortado = False
+        return True
+
+
+def _motor(backend):
+    original = VoiceEngine._make_backends
+    VoiceEngine._make_backends = lambda self: [backend]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine = VoiceEngine(enabled=True)
+            assert engine.wait_ready(5.0)
+    finally:
+        VoiceEngine._make_backends = original
+    return engine
+
+
+def _espera(condicao, limite=3.0):
+    fim = time.monotonic() + limite
+    while time.monotonic() < fim:
+        if condicao():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def test_mudo_corta_a_fala_na_hora():
+    """Inclusive uma fala crítica: quem aperta o mudo quer silêncio agora."""
+    for prioridade in (PRIORITY_NORMAL, PRIORITY_CRITICAL):
+        backend = _BackendLento()
+        engine = _motor(backend)
+        try:
+            engine.say("frase comprida", prioridade)
+            assert backend.falando.wait(3.0), "não começou a falar"
+            assert not engine.is_idle()
+            engine.enabled = False
+            assert _espera(lambda: backend.cortado is not None)
+            assert backend.cortado == "frase comprida", "falou até o fim"
+            assert _espera(engine.is_idle), "ficou marcada como falando"
+        finally:
+            engine.stop()
+    return "cortou normal e crítico"
+
+
+def test_ocioso_muda_junto_com_a_fila():
+    """
+    Depois de `put()` a fila nunca se diz ociosa, até a frase ser terminada —
+    que é quando quem consome volta a pedir a próxima.
+    """
+    q = fila()
+    assert q.idle.is_set()
+    q.put("a", PRIORITY_NORMAL, now=0.0)
+    assert not q.idle.is_set(), "tem frase esperando e se diz ociosa"
+    q.get()
+    assert not q.idle.is_set(), "a frase está sendo falada"
+    t = threading.Thread(target=q.get, daemon=True)
+    t.start()
+    assert q.idle.wait(3.0), "terminou e não avisou"
+    # Entra e sai antes de a thread acordar: volta a ficar ociosa
+    q.put("b", PRIORITY_NORMAL, now=0.0)
+    q.clear()
+    assert q.idle.wait(3.0) or not t.is_alive()
+    q.close()
+    t.join(3.0)
+    assert not t.is_alive()
+    return "ocioso só com a fila vazia e ninguém falando"
+
+
+class _KokoroFalso:
+    def __init__(self, vozes):
+        self.vozes, self.sinteses = vozes, 0
+
+    def get_voices(self):
+        return self.vozes
+
+    def create(self, texto, voice, speed, lang):
+        self.sinteses += 1
+        return [0.5] * 100, 24000
+
+
+VOZES_KOKORO = ["af_heart", "pf_dora", "pm_alex", "pm_santa"]
+
+
+def test_kokoro_obedece_a_escolha_de_voz():
+    def escolhe(vozes=VOZES_KOKORO, **kw):
+        k = voz.KokoroBackend(**{"voice": voz.KOKORO_DEFAULT_VOICE, **kw})
+        k._engine = _KokoroFalso(list(vozes))
+        with contextlib.redirect_stdout(io.StringIO()):
+            return k._resolve_voice()
+    assert escolhe() == "pm_alex"
+    assert escolhe(preferred_voice="Santa") == "pm_santa"
+    assert escolhe(prefer_male=False) == "pf_dora"
+    # O config traz uma voz do Windows: aqui ela não existe, vale o gênero
+    assert escolhe(preferred_voice="Daniel") == "pm_alex"
+    # Escolha pela variável de ambiente é explícita: o gênero não a desfaz
+    assert escolhe(voice="pf_dora") == "pf_dora"
+    assert escolhe(["af_heart", "pf_dora"]) == "pf_dora"
+    engine = VoiceEngine.__new__(VoiceEngine)
+    engine.backend_option, engine.volume = "kokoro", 40
+    engine.preferred_voice, engine.prefer_male = "dora", False
+    k, = engine._make_backends()
+    assert (k.volume, k.preferred_voice, k.prefer_male) == (40, "dora", False)
+    return "nome, gênero e volume chegam ao Kokoro"
+
+
+def test_kokoro_nao_comeca_a_tocar_o_que_ja_foi_cortado():
+    """A síntese demora: se nesse meio-tempo mandaram parar, não toca."""
+    work = tempfile.mkdtemp()
+    tocados = []
+    original, voz._play_wav = voz._play_wav, (
+        lambda path, _stop: tocados.append(path) or True)
+    try:
+        k = voz.KokoroBackend(volume=50)
+        k._engine, k.available = _KokoroFalso(VOZES_KOKORO), True
+        k._cache = voz.AudioCacheManager(cache_dir=work)
+        assert k.speak("oi", lambda: True) is True, \
+            "cortada não é falha: o SAPI assumiria a frase"
+        assert tocados == []
+        k.speak("oi", lambda: False)
+        k.speak("oi", lambda: False, volume=50)
+        assert len(tocados) == 2 and k._engine.sinteses == 1, \
+            "sem volume pedido vale o geral, e o áudio é o mesmo"
+    finally:
+        voz._play_wav = original
+        shutil.rmtree(work, ignore_errors=True)
+    return "cortada antes de tocar; volume geral respeitado"
+
+
+def test_cache_de_audio_e_podado_durante_a_sessao():
+    work = tempfile.mkdtemp()
+    antes = voz.CACHE_MAX_FILES, voz.CACHE_PRUNE_EVERY
+    try:
+        cache = voz.AudioCacheManager(cache_dir=work)
+        cache.prune.__func__.__defaults__ = (5,)
+        voz.CACHE_PRUNE_EVERY = 10
+        for i in range(24):
+            cache.save_wav(f"volta {i}", b"x")
+        n = len(os.listdir(work))
+        assert n <= 5 + 10, f"{n} arquivos: a faxina não passou"
+    finally:
+        voz.CACHE_MAX_FILES, voz.CACHE_PRUNE_EVERY = antes
+        voz.AudioCacheManager.prune.__defaults__ = (antes[0],)
+        shutil.rmtree(work, ignore_errors=True)
+    return f"{n} arquivos depois de 24 frases"
+
+
 for nome, fn in [
+    ("SAPI aplica o volume uma vez só", test_sapi_aplica_o_volume_uma_vez),
+    ("mudo corta a fala na hora", test_mudo_corta_a_fala_na_hora),
+    ("ocioso muda junto com a fila", test_ocioso_muda_junto_com_a_fila),
+    ("Kokoro obedece à escolha de voz", test_kokoro_obedece_a_escolha_de_voz),
+    ("Kokoro não toca o que já foi cortado",
+     test_kokoro_nao_comeca_a_tocar_o_que_ja_foi_cortado),
+    ("cache de áudio é podado durante a sessão",
+     test_cache_de_audio_e_podado_durante_a_sessao),
     ("crítico fura a fila", test_critico_fura_a_fila),
     ("ordem de chegada dentro da prioridade", test_ordem_de_chegada_dentro_da_prioridade),
     ("a fila avisa que chegou algo urgente", test_peek_para_preempcao),

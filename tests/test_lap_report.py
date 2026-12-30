@@ -12,7 +12,6 @@ Valida:
   7. Garantia de que a pasta real telemetry_data/ não é modificada.
 """
 
-import hashlib
 import os
 import shutil
 import sys
@@ -23,23 +22,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from core import corner_analysis as ca
+from core import lap_library
+from core.corner_bests import CornerBestStore
 from core.lap_library import LapLibrary, LapRecord, RetentionPolicy
 from core.lap_report import LapReportGenerator, LapReportResult
-
-
-def _hash_directory(dir_path: str) -> str:
-    """Calcula hash MD5 recursivo do diretório para garantir imutabilidade."""
-    if not os.path.exists(dir_path):
-        return ""
-    hasher = hashlib.md5()
-    for root, _, files in sorted(os.walk(dir_path)):
-        for fname in sorted(files):
-            fpath = os.path.join(root, fname)
-            hasher.update(fname.encode("utf-8"))
-            with open(fpath, "rb") as f:
-                while chunk := f.read(65536):
-                    hasher.update(chunk)
-    return hasher.hexdigest()
 
 
 def _synthetic_lap(n: int = 400, *, speed_base: float = 140.0,
@@ -152,16 +138,18 @@ class TestLapReportGenerator(unittest.TestCase):
 
     def setUp(self):
         self.tmp_dir = tempfile.mkdtemp(prefix="apex_report_test_")
-        self.real_telemetry_dir = os.path.join(ROOT, "telemetry_data")
-        self.initial_hash = _hash_directory(self.real_telemetry_dir)
+        # Pedir a pasta de dados padrão é erro: foi assim que o relatório leu,
+        # por versões, o catálogo real em vez do que lhe foi entregue.
+        self._get_app_dir = lap_library.get_app_dir
+        lap_library.get_app_dir = self._pasta_real_proibida
+
+    def _pasta_real_proibida(self, nome):
+        raise AssertionError(f"o relatório pediu a pasta real '{nome}'")
 
     def tearDown(self):
         if os.path.exists(self.tmp_dir):
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
-        # Garante integridade absoluta dos dados reais
-        final_hash = _hash_directory(self.real_telemetry_dir)
-        self.assertEqual(self.initial_hash, final_hash,
-                         "A pasta telemetry_data/ foi violada ou alterada!")
+        lap_library.get_app_dir = self._get_app_dir
 
     def test_single_lap_report_generation(self):
         """Gera relatório para uma volta solo sem referência externa."""
@@ -302,6 +290,68 @@ class TestLapReportGenerator(unittest.TestCase):
         titles = [t.title for t in res.techniques]
         self.assertFalse(any("Sobreposição Involuntária" in t for t in titles), f"acusou sobreposição involuntária: {titles}")
         self.assertTrue(any("Punta-Taco" in t for t in titles), f"não reconheceu punta-taco: {titles}")
+
+    def test_direcao_da_curva_em_portugues(self):
+        """Mapa automático grava L/R; o relatório é lido em E/D."""
+        curvas = [ca.Corner(name="C1", index=1, start=0.2, end=0.3, direction="L"),
+                  ca.Corner(name="C2", index=2, start=0.55, end=0.65, direction="R"),
+                  ca.Corner(name="C3", index=3, start=0.8, end=0.9)]
+        res = LapReportGenerator().analyze(
+            lap_telemetry=_synthetic_lap(), ref_telemetry=_synthetic_lap(speed_base=150.0),
+            track_name="Monza", corners=curvas)
+        self.assertEqual([c.direction for c in res.corner_rows], ["E", "D", ""])
+
+    def test_ideal_teorica_sai_da_biblioteca_injetada(self):
+        """
+        A linha da Ideal Teórica nunca aparecia: um NameError era engolido, e a
+        biblioteca consultada era sempre a da pasta padrão.
+        """
+        pedidos = []
+        original = CornerBestStore.get_summary
+
+        def espia(store, track, car, corners=None, track_length=0.0):
+            pedidos.append((store.library, track, car, track_length))
+            return original(store, track, car, corners=corners, track_length=track_length)
+
+        lib = LapLibrary(data_dir=os.path.join(self.tmp_dir, "ideal"),
+                         retention=RetentionPolicy(enabled=False))
+        rec = lib.save_lap("Monza", "BMW M4 GT3", telemetry=_synthetic_lap(),
+                           lap_time_str="1:48.000", lap_number=1,
+                           sector_times_ms=[35000, 35000, 38000], full_lap=True)
+        CornerBestStore.get_summary = espia
+        try:
+            self.assertIsNotNone(lib.generate_lap_report("Monza", "BMW M4 GT3", rec))
+        finally:
+            CornerBestStore.get_summary = original
+        self.assertEqual(len(pedidos), 1)
+        biblioteca, pista, _, comprimento = pedidos[0]
+        self.assertIs(biblioteca, lib)
+        self.assertEqual(pista, "Monza")
+        self.assertGreater(comprimento, 3000.0)
+
+    def test_sem_biblioteca_nada_e_lido_do_disco(self):
+        res = LapReportGenerator().analyze(lap_telemetry=_synthetic_lap(),
+                                           track_name="Monza", car_name="BMW")
+        self.assertFalse(res.ideal_corners_str)
+
+    def test_giro_maximo_libera_a_analise_de_trocas(self):
+        """Trocas a 5.000 rpm num motor de 9.000 têm de ser apontadas."""
+        tel = _synthetic_lap()
+        n = len(tel["times"])
+        tel["gear"] = [2 + min(4, i // 20) for i in range(n)]
+        tel["rpm"] = [5000.0] * n
+        tel["gas"] = [1.0] * n
+        lib = LapLibrary(data_dir=os.path.join(self.tmp_dir, "trocas"),
+                         retention=RetentionPolicy(enabled=False))
+
+        def relatorio(volta, **meta):
+            rec = lib.save_lap("Monza", "BMW", telemetry=tel, lap_number=volta,
+                               lap_time_str=f"1:4{volta}.000", full_lap=True,
+                               sector_times_ms=[0, 0, 0], extra_metadata=meta)
+            return lib.generate_lap_report("Monza", "BMW", rec, format="txt")
+
+        self.assertNotIn("5000", relatorio(1).replace(".", ""))
+        self.assertIn("5000", relatorio(2, max_rpm=9000.0).replace(".", ""))
 
     def test_lap_library_export_report(self):
         """Valida métodos generate_lap_report e export_report na LapLibrary."""

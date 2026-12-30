@@ -155,8 +155,73 @@ def test_slug():
     assert ca.track_slug("Autodromo Jose Carlos Pace — Grand Prix (MOCK)") == \
         "autodromo_jose_carlos_pace_grand_prix_mock"
     assert ca.track_slug("") == "unknown_track"
-    assert ca.track_slug("ks_barcelona/layout") == "ks_barcelona_layout"
+    # O prefixo da Kunos não faz parte do nome, e acento não parte a palavra
+    assert ca.track_slug("ks_barcelona/layout") == "barcelona_layout"
+    assert ca.track_slug("ks_interlagos") == ca.track_slug("Interlagos")
+    assert ca.track_slug("Autódromo José Carlos Pace") == \
+        "autodromo_jose_carlos_pace"
+    assert ca.track_slug("Nürburgring") == "nurburgring"
     return ca.track_slug("Spa-Francorchamps")
+
+
+def _com_mapas(arquivos, fn):
+    """Roda `fn` com `track_maps/` apontando para uma pasta só com `arquivos`."""
+    work = tempfile.mkdtemp()
+    original = ca.corner_maps_dir
+    ca.corner_maps_dir = lambda: work
+    try:
+        for nome, curva in arquivos.items():
+            with open(os.path.join(work, nome), "w", encoding="utf-8") as f:
+                json.dump({"track_length": 4000.0, "coverage": 1.0,
+                           "corners": [{"name": curva, "start": 0.1,
+                                        "end": 0.2}]}, f)
+        return fn()
+    finally:
+        ca.corner_maps_dir = original
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_mapa_manual_de_outro_nome_vence_auto():
+    """Interlagos com um .auto no nome atual e um manual no alias: vale o manual."""
+    def carrega():
+        return ca.load_corner_map("Autódromo José Carlos Pace")
+    m = _com_mapas({"autodromo_jose_carlos_pace.auto.json": "auto",
+                    "interlagos.json": "manual"}, carrega)
+    assert m.source == "manual" and m.corners[0].name == "manual"
+    m = _com_mapas({"autodromo_jose_carlos_pace.auto.json": "auto"}, carrega)
+    assert m.source == "auto"
+    return "manual do alias na frente do .auto"
+
+
+def test_mapa_do_mock_nao_serve_a_pista_real():
+    so_mock = {"autodromo_jose_carlos_pace_grand_prix_mock.json": "mock"}
+    for pista in ("Interlagos", "ks_interlagos", "Autodromo Jose Carlos Pace"):
+        assert _com_mapas(so_mock, lambda: ca.load_corner_map(pista)) is None, pista
+    from providers.mock import TRACK_NAME
+    assert _com_mapas(so_mock, lambda: ca.load_corner_map(TRACK_NAME)) is not None
+    # "pace" solto no nome não é Interlagos
+    assert _com_mapas({"interlagos.json": "x"},
+                      lambda: ca.load_corner_map("Space City")) is None
+    return "só o provider MOCK enxerga o mapa do MOCK"
+
+
+def test_mapas_gravados_com_o_nome_antigo_continuam_valendo():
+    antigos = {"ks_monza.auto.json": "monza", "aut_dromo_x.auto.json": "acento"}
+    for pista, curva in (("ks_monza", "monza"), ("Monza", "monza"),
+                         ("Autódromo X", "acento")):
+        m = _com_mapas(antigos, lambda: ca.load_corner_map(pista))
+        assert m is not None and m.corners[0].name == curva, pista
+    return "ks_*.auto.json e nomes com acento ainda são lidos"
+
+
+def test_interlagos_tem_um_mapa_so():
+    a = ca.load_corner_map("Interlagos", 4309.0)
+    b = ca.load_corner_map("ks_interlagos", 4309.0)
+    assert a.source == b.source == "manual"
+    assert [c.to_dict() for c in a.corners] == [c.to_dict() for c in b.corners]
+    assert not os.path.exists(os.path.join(ca.corner_maps_dir(),
+                                           "ks_interlagos.json"))
+    return f"{len(a.corners)} curvas"
 
 
 def test_save_load_roundtrip():
@@ -291,6 +356,180 @@ def test_metrics_basic():
     assert m.section_time is not None and m.section_time > 0
     return (f"freio {m.braking_point_m:.0f}m, v_min {m.v_min:.0f}, "
             f"retomada {m.throttle_point_m:.0f}m, {m.section_time:.3f}s")
+
+
+def test_metrics_progressive_braking():
+    """
+    Freio subindo devagar (3% por amostra) também tem ponto de freada.
+
+    A regra antiga exigia que o pedal saísse de zero para mais de 10% de um
+    quadro para o outro: quem freia progressivo ficava com "--" na tabela.
+    """
+    lap = make_lap()
+    for i, d in enumerate(lap["distance"]):
+        if 1000.0 <= d < 1200.0:
+            lap["brake"][i] = min(0.9, 0.03 * (d - 1000.0) / 5.0)
+    m = ca.analyze_corner(lap, CORNER, TRACK_LENGTH)
+    assert m.braking_point_m is not None, "freada progressiva ficou sem ponto"
+    assert 1015.0 <= m.braking_point_m <= 1025.0, m.braking_point_m
+    return f"freio {m.braking_point_m:.0f}m"
+
+
+def test_metrics_brake_of_another_corner():
+    """
+    Um toque no freio seguido de aceleração é de OUTRA curva; um segundo toque
+    com o carro ainda perdendo velocidade é da mesma freada.
+    """
+    lap = make_lap()
+    for i, d in enumerate(lap["distance"]):
+        if 915.0 <= d < 930.0:                  # toque lá atrás...
+            lap["brake"][i], lap["speed"][i] = 0.3, 200.0
+    m = ca.analyze_corner(lap, CORNER, TRACK_LENGTH)
+    assert abs(m.braking_point_m - 1000.0) <= 5.0, \
+        f"pegou o toque da curva anterior ({m.braking_point_m})"
+
+    lap = make_lap()
+    for i, d in enumerate(lap["distance"]):
+        if 1100.0 <= d < 1120.0:                # soltou e pisou de novo
+            lap["brake"][i] = 0.0
+    m = ca.analyze_corner(lap, CORNER, TRACK_LENGTH)
+    assert abs(m.braking_point_m - 1000.0) <= 5.0, \
+        f"a repisada virou o ponto de freada ({m.braking_point_m})"
+    return "1000 m nos dois casos"
+
+
+def test_metrics_throttle_is_relative_to_the_pedal():
+    """Pedal que para em 0,95 tem retomada plena — no fundo do curso DELE."""
+    lap = make_lap()
+    lap["gas"] = [min(0.95, g) for g in lap["gas"]]
+    m = ca.analyze_corner(lap, CORNER, TRACK_LENGTH)
+    assert m.throttle_point_m is not None, "sem retomada com o pé no fundo"
+    assert abs(m.throttle_point_m - 1450.0) <= 5.0
+    assert ca.throttle_full_level([0.0, 1.0] * 50) == ca.THROTTLE_FULL_THRESHOLD
+    assert ca.throttle_full_level([]) == ca.THROTTLE_FULL_THRESHOLD
+    return f"retomada {m.throttle_point_m:.0f}m"
+
+
+# ---------------------------------------------------------------------------
+# A volta é um círculo
+# ---------------------------------------------------------------------------
+
+def test_signed_dist():
+    assert ca.signed_dist_to(4290.0, 100.0, 4309.0) == 119.0
+    assert ca.signed_dist_to(100.0, 4290.0, 4309.0) == -119.0
+    assert ca.signed_dist_to(500.0, 800.0, 4309.0) == 300.0
+    assert ca.signed_dist_to(800.0, 500.0, 4309.0) == -300.0
+    assert ca.signed_dist_to(4290.0, 100.0, 0.0) == -4190.0, "sem comprimento"
+    return "119 m à frente, e não 4190 m atrás"
+
+
+def test_corner_at_wraps():
+    """Frear antes da linha é frear para a Curva 1, não sair da última."""
+    curvas = [ca.Corner(1, "C1", 0.02, 0.05), ca.Corner(2, "C2", 0.50, 0.55),
+              ca.Corner(3, "C3", 0.90, 0.97)]
+    L = 4000.0
+
+    def em(metros):
+        c, fase = ca.corner_at(curvas, L, metros)
+        return (c.index if c else None), fase
+
+    assert em(3950.0) == (1, ca.PHASE_BRAKING), em(3950.0)    # 130 m da C1
+    assert em(3990.0) == (1, ca.PHASE_BRAKING), em(3990.0)
+    assert em(3870.0)[0] == 3, "dentro da última curva continua sendo ela"
+    assert em(40.0) == (1, ca.PHASE_BRAKING)
+    assert em(1000.0) == (None, "")
+    # Última curva colada na linha: a saída dela atravessa para a volta nova
+    curvas = [ca.Corner(1, "C1", 0.30, 0.35), ca.Corner(2, "C2", 0.95, 1.0)]
+    assert em(50.0) == (2, ca.PHASE_EXIT), em(50.0)
+    return "freada da C1 a 50 m da linha; saída da última depois dela"
+
+
+def _volta_circular(brake_at, *, L=4000.0, inicio=60.0, fim=200.0, passo=2.0,
+                    v_inicio=None):
+    """Volta de 4 km cuja Curva 1 começa a 60 m da linha."""
+    tel = {k: [] for k in ("times", "distance", "speed", "gas", "brake")}
+    t = d = 0.0
+    while d <= L:
+        # metros desde o ponto de freada, no sentido da volta
+        x = (d - brake_at) % L
+        freando = x < (inicio - brake_at) % L
+        if freando:
+            v = 250.0 - 150.0 * x / ((inicio - brake_at) % L)
+        elif inicio <= d <= fim:
+            v = 100.0
+        else:
+            v = min(250.0, 100.0 + max(0.0, d - fim) * 0.5)
+        if v_inicio is not None and d < 20.0:
+            v = v_inicio
+        tel["distance"].append(d)
+        tel["times"].append(t)
+        tel["speed"].append(v)
+        tel["brake"].append(0.8 if freando else 0.0)
+        tel["gas"].append(0.0 if freando else 1.0)
+        t += passo / max(1.0, v / 3.6)
+        d += passo
+    return tel
+
+
+C1_DA_LINHA = [ca.Corner(1, "C1", 60.0 / 4000.0, 200.0 / 4000.0),
+               ca.Corner(2, "C2", 0.60, 0.70)]
+
+
+def test_braking_before_the_line():
+    """A freada da Curva 1 começa 80 m antes da linha — e é encontrada lá."""
+    lap = _volta_circular(3920.0)
+    m1 = ca.analyze_lap(lap, C1_DA_LINHA, 4000.0)[0]
+    assert m1.braking_point_m is not None, "a freada antes da linha sumiu"
+    assert abs(m1.braking_point_m - 3920.0) <= 4.0, m1.braking_point_m
+    # Contra quem freia DEPOIS da linha a diferença é de metros, não de voltas
+    ref = _volta_circular(10.0)
+    c = ca.compare_laps(lap, ref, C1_DA_LINHA, 4000.0)[0]
+    assert abs(c.delta_braking_m - (-90.0)) <= 6.0, c.delta_braking_m
+    c = ca.compare_laps(ref, lap, C1_DA_LINHA, 4000.0)[0]
+    assert abs(c.delta_braking_m - 90.0) <= 6.0, c.delta_braking_m
+    return f"freio {m1.braking_point_m:.0f}m, delta {-c.delta_braking_m:+.0f}m"
+
+
+def test_braking_before_the_line_needs_continuity():
+    """
+    Volta que começou parada não emenda na reta; e a volta anterior, quando
+    existe, é a dona da freada.
+    """
+    do_box = _volta_circular(3920.0, v_inicio=20.0)
+    m = ca.analyze_corner(do_box, C1_DA_LINHA[0], 4000.0)
+    assert m.braking_point_m is None, m.braking_point_m
+    # Só o começo da volta em andamento, com a anterior ao lado
+    andando = {k: v[:120] for k, v in _volta_circular(3920.0).items()}
+    m = ca.analyze_corner(andando, C1_DA_LINHA[0], 4000.0)
+    assert m.braking_point_m is None, "não há de onde tirar a freada"
+    m = ca.analyze_corner(andando, C1_DA_LINHA[0], 4000.0,
+                          previous=_volta_circular(3880.0))
+    assert abs(m.braking_point_m - 3880.0) <= 4.0, m.braking_point_m
+    return "box não emenda; volta anterior vale"
+
+
+def test_interp_outside_the_recording():
+    """Fora do trecho gravado não há tempo — e nem recorde impossível."""
+    lap = make_lap()
+    assert ca.time_at_distance(lap, 2000.0 + ca.EDGE_TOLERANCE_M) is not None
+    corte = next(i for i, d in enumerate(lap["distance"]) if d >= 1400.0)
+    parcial = {k: v[corte:] for k, v in lap.items()}        # começa no miolo
+    assert ca.time_at_distance(parcial, 1200.0) is None
+    m = ca.analyze_corner(parcial, CORNER, TRACK_LENGTH)
+    assert m.section_time is None, f"trecho de {m.section_time:.3f}s inventado"
+    sem_fim = {k: v[:corte] for k, v in lap.items()}
+    assert ca.analyze_corner(sem_fim, CORNER, TRACK_LENGTH).section_time is None
+    return "sem tempo de trecho nas duas pontas"
+
+
+def test_feminine_names():
+    for nome in ("Junção", "JUNÇÃO", "Chicane do Lago", "Variante Ascari",
+                 "Ferradura", "Curva 7", "C7"):
+        assert ca.corner_article(nome) == "na", nome
+        assert ca.corner_article(nome, "de") == "da", nome
+    for nome in ("Pinheirinho", "Bico de Pato", "Mergulho", "S do Senna", ""):
+        assert ca.corner_article(nome) == "no", nome
+    return "na Junção, na Chicane, no Mergulho"
 
 
 def test_metrics_missing_channels():
@@ -794,7 +1033,93 @@ def test_consenso_mantem_a_mao_das_curvas():
     return f"mãos: {''.join(maos)}"
 
 
+def _curvas(*trechos, L=4000.0):
+    return [ca.Corner(i, f"Curva {i}", a / L, b / L, mao)
+            for i, (a, b, mao) in enumerate(trechos, start=1)]
+
+
+def _resumo(curvas, L=4000.0):
+    return [(round(c.start * L), round(c.end * L), c.direction) for c in curvas]
+
+
+def test_consenso_preserva_curvas_ligadas():
+    """
+    Duas curvas coladas do MESMO lado, separadas em cada volta, continuam duas.
+
+    Nas casas da votação elas são um bloco contínuo, e o consenso as entregava
+    fundidas: a pista perdia curvas justamente ao confirmar o mapa.
+    """
+    voltas = [_curvas((1000, 1200, "R"), (1200 + j, 1400, "R"), (2000, 2200, "L"))
+              for j in (0, 10, -10)]
+    for v, j in zip(voltas, (0, 10, -10)):
+        v[0].end = v[1].start
+    curvas = ca._vote_corners(voltas, 4000.0)
+    assert len(curvas) == 3, _resumo(curvas)
+    assert abs(curvas[0].end * 4000.0 - 1200.0) <= 10.0, _resumo(curvas)
+    # Fronteira que uma volta só viu não parte a curva das outras duas
+    inteira = _curvas((1000, 1400, "R"), (2000, 2200, "L"))
+    curvas = ca._vote_corners([voltas[0], inteira, inteira], 4000.0)
+    assert len(curvas) == 2, _resumo(curvas)
+    return "3 curvas; fronteira solitária ignorada"
+
+
+def test_consenso_respeita_troca_de_mao():
+    """Chicane cuja fronteira cada volta pôs num lugar: a mão ainda separa."""
+    voltas = [_curvas((1000, f, "R"), (f, 1400, "L")) for f in (1130, 1200, 1270)]
+    curvas = ca._vote_corners(voltas, 4000.0)
+    assert [c.direction for c in curvas] == ["R", "L"], _resumo(curvas)
+    return str(_resumo(curvas))
+
+
+def test_consenso_um_voto_por_volta():
+    """Na casa da fronteira, uma volta com duas curvas coladas vota uma vez."""
+    # Só ESTA volta viu curva aqui. Contando por curva, a casa dividida tinha
+    # 2 votos de 3 — maioria — e um trecho colado nela passava do mínimo.
+    sozinha = _curvas((1000, 1002, "R"), (1002, 1004, "R"), (1004, 1200, "R"))
+    outras = _curvas((2000, 2200, "L"))
+    lados = ca._vote_corners([sozinha, outras, outras], 4000.0)
+    assert _resumo(lados) == [(2000, 2200, "L")], _resumo(lados)
+    casas_min, ca.MIN_CORNER_LENGTH_M = ca.MIN_CORNER_LENGTH_M, 5.0
+    try:
+        lados = ca._vote_corners([sozinha, outras, outras], 4000.0)
+    finally:
+        ca.MIN_CORNER_LENGTH_M = casas_min
+    assert _resumo(lados) == [(2000, 2200, "L")], _resumo(lados)
+    return "nenhuma casa ganha maioria com uma volta"
+
+
+def test_consenso_nao_perde_curva_da_pista_de_15():
+    limpa = _pista_sintetica(_PISTA_15, _PISTA_15_LEN)
+    uma = ca.detect_corners(limpa, _PISTA_15_LEN)
+    tres = ca.build_consensus_corner_map("P", [limpa] * 3, _PISTA_15_LEN)
+    assert len(tres.corners) == len(uma), \
+        f"consenso {len(tres.corners)} x {len(uma)} de uma volta"
+    return f"{len(uma)} curvas nos dois"
+
+
 for name, fn in [
+    ("mapa manual de outro nome vence o .auto",
+     test_mapa_manual_de_outro_nome_vence_auto),
+    ("mapa do MOCK não serve à pista real",
+     test_mapa_do_mock_nao_serve_a_pista_real),
+    ("mapas com o nome antigo continuam valendo",
+     test_mapas_gravados_com_o_nome_antigo_continuam_valendo),
+    ("Interlagos tem um mapa só", test_interlagos_tem_um_mapa_so),
+    ("freada progressiva tem ponto de freada", test_metrics_progressive_braking),
+    ("freada de outra curva não conta", test_metrics_brake_of_another_corner),
+    ("retomada plena é relativa ao pedal",
+     test_metrics_throttle_is_relative_to_the_pedal),
+    ("distância circular", test_signed_dist),
+    ("corner_at atravessa a linha", test_corner_at_wraps),
+    ("freada antes da linha é da Curva 1", test_braking_before_the_line),
+    ("a emenda da volta exige continuidade",
+     test_braking_before_the_line_needs_continuity),
+    ("fora da gravação não há tempo", test_interp_outside_the_recording),
+    ("gênero dos nomes de curva", test_feminine_names),
+    ("consenso preserva curvas ligadas", test_consenso_preserva_curvas_ligadas),
+    ("consenso respeita a troca de mão", test_consenso_respeita_troca_de_mao),
+    ("consenso: um voto por volta", test_consenso_um_voto_por_volta),
+    ("consenso não perde curva", test_consenso_nao_perde_curva_da_pista_de_15),
     ("mapa manual em posição relativa (ordenado e renumerado)", test_parse_relative),
     ("mapa manual em metros", test_parse_meters),
     ("mapa com linhas inválidas é filtrado", test_parse_rejects_garbage),

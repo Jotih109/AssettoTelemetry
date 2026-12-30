@@ -1,5 +1,6 @@
 PyQt5>=5.15.10
 pyqtgraph>=0.13.7
+numpy>=1.24
 
 # Opcional — voz do Engenheiro de Pista (SAPI do Windows).
 # Sem isto o app funciona igual: o painel de texto continua, só não fala.
@@ -14,4 +15,3 @@ pywin32>=306; sys_platform == 'win32'
 # Vozes pt-BR do v1.0: pm_alex e pm_santa (masculinas), pf_dora (feminina).
 # O padrão é pm_alex; troque com APEXVIEW_KOKORO_VOICE.
 # kokoro-onnx>=0.4.0
-# numpy>=1.24

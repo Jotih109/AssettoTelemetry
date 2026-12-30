@@ -33,7 +33,8 @@ if hasattr(sys.stdout, "reconfigure"):
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.lap_library import (
-    LapLibrary, LapRecord, RetentionPolicy, compact_telemetry, clean_name,
+    CHANNEL_PRECISION, LapLibrary, LapRecord, RetentionPolicy,
+    clean_name, compact_telemetry, read_json_file, write_bytes_atomic,
 )
 
 results = []
@@ -342,6 +343,144 @@ try:
     check("disk_usage soma os bytes gravados",
           lib.disk_usage(TRACK, CAR) >= on_disk,
           f"{lib.disk_usage(TRACK, CAR)} bytes")
+
+    # --- 13. Quarentena só do que é nosso ------------------------------------
+    externo = os.path.join(work, "pacote_do_amigo.apex")
+    with open(externo, "wb") as f:
+        f.write(b"\x1f\x8b isto nao e um gzip inteiro")
+    check("pacote externo ilegível não importa", lib.import_lap_file(externo) is None)
+    check("...e continua onde o piloto o deixou, com o mesmo nome",
+          os.path.exists(externo) and not os.path.exists(externo + ".corrupt"))
+    check("read_json_file não isola por padrão",
+          read_json_file(externo) is None and os.path.exists(externo))
+    check("...e isola quando o arquivo é do app",
+          read_json_file(externo, quarantine_corrupt=True) is None
+          and os.path.exists(externo + ".corrupt") and not os.path.exists(externo))
+
+    # Arquivo bom, mas inacessível no momento: nunca pode ir para a quarentena
+    import builtins
+    bom = os.path.join(work, "bom.json")
+    write_bytes_atomic(bom, b'{"a": 1}')
+    abrir = builtins.open
+
+    def nega(caminho, *a, **k):
+        if str(caminho) == bom:
+            raise PermissionError(13, "em uso por outro programa", caminho)
+        return abrir(caminho, *a, **k)
+
+    builtins.open = nega
+    try:
+        negado = read_json_file(bom, quarantine_corrupt=True)
+    finally:
+        builtins.open = abrir
+    check("arquivo em uso não é tratado como corrompido",
+          negado is None and os.path.exists(bom) and read_json_file(bom) == {"a": 1})
+
+    # --- 14. Nomes de pasta ----------------------------------------------------
+    for bruto, esperado in (("Spa", "Spa"), ("..", "x"), (".", "x"), ("", "x"),
+                            (None, "x"), ("  Spa. ", "Spa"), ("Spa...", "Spa"),
+                            ("CON", "_CON"), ("nul", "_nul"), ("Com1.txt", "_Com1.txt"),
+                            ("Console", "Console"), ("a/../../b", "a....b"),
+                            ("Nord\nschleife\t", "Nordschleife"), ("C:\\Temp", "CTemp")):
+        check(f"clean_name({bruto!r}) = {esperado!r}",
+              clean_name(bruto, "x") == esperado, repr(clean_name(bruto, "x")))
+    raiz = os.path.realpath(lib_dir)
+    for t_, c_ in (("..", ".."), ("../..", "x"), ("C:/Windows", "System32"), ("CON", "NUL")):
+        pasta = os.path.realpath(lib.folder_for(t_, c_))
+        check(f"folder_for({t_!r}, {c_!r}) fica dentro da pasta de dados",
+              pasta.startswith(raiz + os.sep), pasta)
+
+    # Segunda tranca: se o nome passasse, o caminho real ainda barra
+    preso = LapLibrary(data_dir=os.path.join(work, "preso"))
+    preso._key = lambda track, car: "..|fora"
+    try:
+        preso.folder_for("a", "b")
+        barrou = False
+    except ValueError:
+        barrou = True
+    check("caminho que sai da pasta de dados levanta ValueError", barrou)
+
+    # --- 15. Gravação atômica -----------------------------------------------------
+    cwd = os.getcwd()
+    os.chdir(work)
+    try:
+        ok_rel = write_bytes_atomic("relativo.bin", b"abc")
+        lido = open("relativo.bin", "rb").read()
+    finally:
+        os.chdir(cwd)
+    check("write_bytes_atomic aceita nome relativo, sem pasta", ok_rel and lido == b"abc")
+
+    import threading
+    alvo = os.path.join(work, "disputado.bin")
+    blocos = [bytes([65 + i]) * 200_000 for i in range(6)]
+    ts = [threading.Thread(target=lambda b=b: write_bytes_atomic(alvo, b)) for b in blocos]
+    for th in ts:
+        th.start()
+    for th in ts:
+        th.join()
+    check("gravações simultâneas não se misturam", open(alvo, "rb").read() in blocos)
+    trocar, tentativas = os.replace, []
+
+    def ocupado_2x(src, dst):
+        tentativas.append(1)
+        if len(tentativas) <= 2:
+            raise PermissionError(5, "Acesso negado", dst)
+        return trocar(src, dst)
+
+    os.replace = ocupado_2x
+    try:
+        gravou = write_bytes_atomic(alvo, b"depois do antivirus")
+    finally:
+        os.replace = trocar
+    check("arquivo ocupado por um instante não perde a gravação",
+          gravou and len(tentativas) == 3
+          and open(alvo, "rb").read() == b"depois do antivirus")
+    check("nenhum temporário fica para trás",
+          not [n for n in os.listdir(work) if n.endswith(".tmp")],
+          str([n for n in os.listdir(work) if n.endswith(".tmp")]))
+
+    # --- 16. Só volta limpa é referência ---------------------------------------------
+    vlib = LapLibrary(data_dir=os.path.join(work, "validas"),
+                      retention=RetentionPolicy(enabled=False))
+    comum = dict(telemetry=_telemetry(60), sector_times_ms=[0, 0, 0], session_id="s1",
+                 full_lap=True)
+    suja = vlib.save_lap(TRACK, CAR, lap_time_str="1:20.000", valid=False, **comum)
+    limpa = vlib.save_lap(TRACK, CAR, lap_time_str="1:30.000", valid=True,
+                          extra_metadata={"max_rpm": 9100.0}, **comum)
+    check("volta suja não é material de referência",
+          not suja.is_reference_material and limpa.is_reference_material)
+    check("a melhor do catálogo e da sessão é a limpa",
+          vlib.catalog()[0]["best"].lap_id == limpa.lap_id
+          and vlib.sessions(TRACK, CAR)[0]["best"].lap_id == limpa.lap_id)
+    check("a volta suja continua listada", len(vlib.records(TRACK, CAR)) == 2)
+    check("volta sem max_rpm aproveita o do mesmo carro",
+          suja.max_rpm == 0.0 and vlib.max_rpm_for(TRACK, CAR, suja) == 9100.0)
+    relida = LapLibrary(data_dir=vlib.data_dir, retention=RetentionPolicy(enabled=False))
+    check("max_rpm sobrevive a reabrir o catálogo",
+          relida.max_rpm_for(TRACK, CAR) == 9100.0)
+
+    # --- 17. Retenção com config.json quebrado -----------------------------------------
+    padrao = RetentionPolicy()
+    for lixo in (None, "sim", [], {"keep_recent": "duzentas"}, {"keep_best": None},
+                 {"keep_recent": float("nan")}, {"keep_best": True}, {"enabled": "não"}):
+        rp = RetentionPolicy.from_dict(lixo)
+        check(f"RetentionPolicy.from_dict({lixo!r}) cai no padrão",
+              (rp.enabled, rp.keep_best, rp.keep_recent)
+              == (padrao.enabled, padrao.keep_best, padrao.keep_recent), str(rp))
+    rp = RetentionPolicy.from_dict({"keep_recent": 7, "keep_best": "lixo", "enabled": False})
+    check("um campo ruim não estraga os outros",
+          rp.keep_recent == 7 and rp.keep_best == padrao.keep_best and rp.enabled is False)
+
+    # --- 18. Arredondamento vetorizado igual ao round() -----------------------------------
+    import random as _random
+    _r = _random.Random(7)
+    bruto = {c: [_r.uniform(-900, 900) for _ in range(500)] for c in CHANNEL_PRECISION}
+    compacto = compact_telemetry(bruto)
+    check("compact_telemetry arredonda como o round()",
+          all(compacto[c] == [round(v, nd) for v in bruto[c]]
+              for c, nd in CHANNEL_PRECISION.items()))
+    check("...e devolve listas, que o JSON sabe gravar",
+          all(type(v) is list and type(v[0]) is float for v in compacto.values()))
 
 finally:
     shutil.rmtree(work, ignore_errors=True)

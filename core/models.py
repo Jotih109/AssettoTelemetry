@@ -1,5 +1,32 @@
 import dataclasses
-from typing import List
+from typing import List, Optional
+
+
+def raw_gear_to_display(raw_gear) -> Optional[int]:
+    """
+    Marcha do jogo -> marcha que o piloto conhece: -1=Ré, 0=Neutro, 1=1ª...
+
+    O AC numera 0=Ré, 1=Neutro, 2=1ª, e é assim que ela é gravada. Cada tela
+    convertia (ou esquecia de converter) por conta própria, e metade delas
+    mostrava uma marcha a mais. None quando não há marcha para mostrar.
+    """
+    try:
+        return max(-1, int(round(float(raw_gear))) - 1)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def format_gear(raw_gear, ordinal: bool = True) -> str:
+    """Marcha do jogo como texto: "R", "N", "1ª"... ("1" com ordinal=False)."""
+    g = raw_gear_to_display(raw_gear)
+    if g is None:
+        return "–"
+    if g < 0:
+        return "R"
+    if g == 0:
+        return "N"
+    return f"{g}ª" if ordinal else str(g)
+
 
 @dataclasses.dataclass
 class TelemetryState:

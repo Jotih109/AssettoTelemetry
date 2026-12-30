@@ -10,8 +10,8 @@ focado na experiência de engenharia de corrida real (estilo MoTeC i2 Pro, VRS, 
     onde fez trail braking aliviando o pedal na entrada, e onde retomou acelerador pleno.
   * Marcadores de Curvas e Ápices: pontos de início de frenagem com velocidade (km/h)
     e velocidade mínima no ápice marcados diretamente sobre a pista.
-  * Inspeção Ponto a Ponto Sincronizada: passe o mouse ou clique no traçado ou gráficos
-    para inspecionar qualquer metro da volta em tempo real.
+  * Inspeção Ponto a Ponto Sincronizada: clique (ou arraste) no traçado, ou passe o mouse
+    nos gráficos, para inspecionar qualquer metro da volta em tempo real.
   * Círculo de Atrito G-G (Friction Circle): veja o aproveitamento do limite de aderência.
   * HUD de Telemetria: velocímetro digital, barras de pedais, ângulo de volante, marcha, RPM.
   * Replay com Velocidade Variável: assista à volta se desenhar na pista com play/pause e scrubber.
@@ -22,30 +22,21 @@ Como executar:
 """
 
 import argparse
-import os
 import sys
-import traceback
+
+from core.logging_setup import start_app_logging
+
+if __name__ == "__main__":
+    # Antes dos imports pesados: ver ApexView.pyw
+    start_app_logging("ApexView_POS")
+
 from PyQt5.QtWidgets import QApplication
 
 from core.lap_library import LapLibrary, RetentionPolicy
 from ui.telemetry_studio import TelemetryStudioWindow
 
 
-def _install_crash_guard():
-    """Garante que exceções não tratadas sejam registradas no console sem abortar bruscamente."""
-    def hook(exc_type, exc_value, exc_tb):
-        if issubclass(exc_type, KeyboardInterrupt):
-            sys.__excepthook__(exc_type, exc_value, exc_tb)
-            return
-        print("[!] Erro não tratado na Telemetria:")
-        traceback.print_exception(exc_type, exc_value, exc_tb)
-
-    sys.excepthook = hook
-
-
 def main():
-    _install_crash_guard()
-
     parser = argparse.ArgumentParser(
         prog="ApexView_POS.pyw", add_help=True,
         description="ApexView Telemetry Studio — Análise Ponto a Ponto de Telemetria"

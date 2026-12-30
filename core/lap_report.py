@@ -22,13 +22,14 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import math
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional
 
 from core import corner_analysis as ca
 from core import driving_analysis as da
-from core.paths import get_app_dir
+
+if TYPE_CHECKING:
+    from core.lap_library import LapLibrary
 
 
 # ---------------------------------------------------------------------------
@@ -147,11 +148,18 @@ class LapReportGenerator:
                 ref_sector_times_ms: Optional[List[int]] = None,
                 date_str: str = "", is_valid: bool = True,
                 max_rpm: float = 0.0,
-                corners: Optional[List[ca.Corner]] = None) -> LapReportResult:
+                corners: Optional[List[ca.Corner]] = None,
+                library: Optional["LapLibrary"] = None) -> LapReportResult:
         """
         Executa a análise aprofundada da volta e retorna LapReportResult.
+
+        `library` é o catálogo de onde a volta veio: é dele que sai a Ideal
+        Teórica por trechos. Sem ele o relatório fica completo, só sem essa
+        linha — nada é lido da pasta de dados por conta própria.
+        `max_rpm` (giro máximo do carro) libera a avaliação de troca de marcha.
         """
-        lap_ch = da.LapChannels(lap_telemetry or {})
+        lap_telemetry = lap_telemetry or {}
+        lap_ch = da.LapChannels(lap_telemetry)
         ref_ch = da.LapChannels(ref_telemetry or {}) if ref_telemetry else None
 
         # Comprimento da pista
@@ -201,8 +209,8 @@ class LapReportGenerator:
         for cmp_ in comparisons:
             c = cmp_.corner
             nome = c.name or f"C{c.index}"
-            direcao = c.direction or ("D" if c.direction == "R" else ("E" if c.direction == "L" else ""))
-            
+            direcao = {"R": "D", "L": "E"}.get(c.direction, c.direction or "")
+
             lap_dt = cmp_.lap.section_time
             ref_dt = cmp_.ref.section_time if cmp_.ref else None
             d_time = cmp_.delta_time
@@ -285,7 +293,7 @@ class LapReportGenerator:
                     if not motivos:
                         motivos.append("contorno fluido e sem perdas de aderência")
 
-                    desc = f"Execução superior na {nome}. Você " + " e ".join(motivos) + "."
+                    desc = f"Execução superior {ca.corner_article(nome)} {nome}. Você " + " e ".join(motivos) + "."
                     positives.append(ReportItem(
                         category="positive",
                         title=f"{nome}: Ganho de {abs(d_time):.2f}s",
@@ -396,7 +404,7 @@ class LapReportGenerator:
                     negatives.append(ReportItem(
                         category="negative",
                         title=f"{nome}: Perda de +{d_time:.2f}s",
-                        description=f"Prejuízo na {nome}: " + " e ".join(causas[:2]) + ".",
+                        description=f"Prejuízo {ca.corner_article(nome)} {nome}: " + " e ".join(causas[:2]) + ".",
                         why=" ".join(whys[:2]),
                         action=actions[0] if actions else "",
                         corner_index=c.index,
@@ -420,12 +428,6 @@ class LapReportGenerator:
                         potential_gain_s=d_time
                     ))
 
-            else:
-                # Análise solo (sem volta de referência)
-                if lap_vmin is not None:
-                    if lap_vmin < 60.0 and (not lap_brake):
-                        pass
-
         # Ordenar os negativos e melhorias pelo tempo em jogo (maior perda primeiro)
         negatives.sort(key=lambda item: -(item.time_delta_s or 0.0))
         improvements.sort(key=lambda item: -(item.time_delta_s or 0.0))
@@ -437,8 +439,9 @@ class LapReportGenerator:
         techniques: List[ReportItem] = []
 
         # 1. Pedais: Sobreposição e Punta-Taco
-        pt_report = da.punta_taco_analysis(lap_ch)
-        unwanted_overlap = da.unwanted_brake_throttle_overlap(lap_ch)
+        blips = da.detect_punta_tacos(lap_ch)
+        pt_report = da.punta_taco_analysis(lap_ch, blips)
+        unwanted_overlap = da.unwanted_brake_throttle_overlap(lap_ch, blips)
 
         if pt_report and pt_report.heel_and_toe_detected:
             if pt_report.unstable_blips > 0 and pt_report.worst_brake_drop >= 0.18:
@@ -487,7 +490,7 @@ class LapReportGenerator:
                     ))
 
         # 2. Pedais: Modulação e Soltura de Freio
-        b_rep = da.brake_release_report(lap_ch)
+        b_rep = da.brake_release_report(lap_ch, da.brake_zones(lap_ch, blips))
         if b_rep:
             if b_rep.fraction >= 0.35:
                 techniques.append(ReportItem(
@@ -579,17 +582,18 @@ class LapReportGenerator:
 
         ideal_corners_str = ""
         ideal_potential_gain_str = ""
-        try:
-            from core.lap_library import LapLibrary
-            from core.corner_bests import CornerBestStore
-            lib = LapLibrary()
-            store = CornerBestStore(lib)
-            summary = store.get_summary(track_name, car_name, corners=corners, track_length=track_len)
-            if summary and summary.ideal_time_s > 0:
-                ideal_corners_str = summary.ideal_time_str
-                ideal_potential_gain_str = summary.delta_str
-        except Exception:
-            pass
+        if library is not None:
+            try:
+                from core.corner_bests import CornerBestStore
+                summary = CornerBestStore(library).get_summary(
+                    track_name, car_name, corners=corners, track_length=track_length)
+                if summary and summary.ideal_time_s > 0:
+                    ideal_corners_str = summary.ideal_time_str
+                    ideal_potential_gain_str = summary.delta_str
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                # A Ideal Teórica é um extra: sem ela o relatório ainda vale. Mas
+                # a falha aparece — calada, ela escondeu um NameError por versões.
+                print(f"[LapReport] Ideal Teórica por trechos indisponível: {e}")
 
         return LapReportResult(
             track=track_name or "Pista",

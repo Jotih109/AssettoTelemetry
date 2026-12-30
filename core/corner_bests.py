@@ -23,7 +23,7 @@ Duas maneiras de encher esse arquivo:
   o arquivo. Custa ~110 ms para cinco voltas e acontece uma vez só.
 
 **A assinatura do mapa de curvas é gravada junto**, e o arquivo é descartado se
-ela mudar. Um mapa detectado automaticamente pode ser refeito com outro número
+a geometria dela mudar. Um mapa detectado automaticamente pode ser refeito com outro número
 de curvas — e aí a "curva 5" de ontem não é a curva 5 de hoje. Comparar os
 dois seria pior que não comparar nada.
 """
@@ -173,6 +173,11 @@ class CornerBestStore:
 
     def __init__(self, library: LapLibrary):
         self.library = library
+        # Tempo de cada curva dentro do PB. Achar isso abre a telemetria da
+        # volta e passa por todas as curvas; o resultado só muda se o PB ou o
+        # mapa mudar, então basta lembrar o último.
+        self._pb_key = None
+        self._pb_times: Dict[int, float] = {}
 
     def path_for(self, track: str, car: str) -> str:
         return os.path.join(self.library.folder_for(track, car), FILENAME)
@@ -212,13 +217,15 @@ class CornerBestStore:
         `(melhores_por_curva, ids_das_voltas_já_vistas)`.
 
         Devolve vazio quando o arquivo não existe, é de outra versão ou foi
-        gravado com outro mapa de curvas.
+        gravado com outro mapa de curvas. O que se compara é a GEOMETRIA: só
+        promover o mapa de `.auto.json` para `.json` não muda curva nenhuma de
+        lugar, e apagar os recordes por isso seria perda pura.
         """
         lido = self._read(track, car)
         if lido is None:
             return {}, []
         bests, vistas, gravada = lido
-        if gravada != signature:
+        if signature_geometry(gravada) != signature_geometry(signature):
             print("[CornerBests] O mapa de curvas mudou: as melhores passagens "
                   "de antes não valem mais para as curvas de agora.")
             return {}, []
@@ -230,11 +237,10 @@ class CornerBestStore:
         """
         O mesmo conteúdo, para quem só vai SOMAR os trechos.
 
-        `load()` exige a assinatura inteira porque o coach compara curva a
-        curva com o mapa que está na tela: lá, errar a curva é cobrar a freada
-        no lugar errado. Somar os melhores trechos é outra coisa — os números
-        gravados já são todos do mesmo mapa, e o total continua valendo mesmo
-        sem saber de que origem aquele mapa veio.
+        `load()` exige o mapa que está na tela porque o coach compara curva a
+        curva: lá, errar a curva é cobrar a freada no lugar errado. Somar os
+        melhores trechos é outra coisa — os números gravados já são todos do
+        mesmo mapa, e o total continua valendo mesmo sem ter o mapa em mãos.
 
         Com `corners` em mãos a geometria ainda é conferida, porque aí os
         índices vão ser cruzados com as curvas de agora.
@@ -339,17 +345,33 @@ class CornerBestStore:
         """
         Resumo da Volta Ideal Teórica somando os melhores trechos.
 
-        Com `signature`, a conferência é a mesma do coach (assinatura inteira).
-        Sem ela, vale a geometria das `corners` — ver `load_for_summary`.
+        Com `signature`, a conferência é a mesma do coach. Sem ela, vale a
+        geometria das `corners` — ver `load_for_summary`.
         """
         if signature:
             bests, _ = self.load(track, car, signature)
         else:
             bests, _ = self.load_for_summary(track, car, corners)
         pb = self.library.personal_best(track, car)
+        pb_times = None
+        if bests and pb is not None and corners and track_length > 0:
+            pb_times = self.pb_corner_times(track, car, pb, corners, track_length)
         return calculate_corner_bests_summary(
-            track, car, bests, pb, self.library, corners=corners, track_length=track_length
+            track, car, bests, pb, self.library, corners=corners,
+            track_length=track_length, pb_corner_times=pb_times
         )
+
+    def pb_corner_times(self, track: str, car: str, pb: LapRecord,
+                        corners: List["ca.Corner"],
+                        track_length: float) -> Dict[int, float]:
+        """Tempo de cada curva na volta `pb`, calculado uma vez por PB e mapa."""
+        key = (track, car, pb.lap_id, pb.lap_time_ms,
+               map_signature(corners), round(track_length, 2))
+        if key != self._pb_key:
+            self._pb_times = corner_times_of_lap(
+                self.library.load_telemetry(track, car, pb), corners, track_length)
+            self._pb_key = key
+        return self._pb_times
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +394,16 @@ class CornerBestsSummary:
     corner_gains: Dict[int, float] = dataclasses.field(default_factory=dict)
 
 
+def corner_times_of_lap(telemetry: Optional[dict], corners: List["ca.Corner"],
+                        track_length: float) -> Dict[int, float]:
+    """`{índice da curva: segundos no trecho}`; vazio se não há telemetria."""
+    if not telemetry:
+        return {}
+    return {m.corner.index: float(m.section_time)
+            for m in ca.analyze_lap(telemetry, corners, track_length)
+            if m.corner and m.section_time and m.section_time > 0}
+
+
 def calculate_corner_bests_summary(
     track: str,
     car: str,
@@ -379,7 +411,8 @@ def calculate_corner_bests_summary(
     pb_lap: Optional[LapRecord],
     library: LapLibrary,
     corners: Optional[List["ca.Corner"]] = None,
-    track_length: float = 0.0
+    track_length: float = 0.0,
+    pb_corner_times: Optional[Dict[int, float]] = None
 ) -> CornerBestsSummary:
     """
     Volta Ideal Teórica por Trechos: o seu Personal Best descontado do tempo que
@@ -394,6 +427,9 @@ def calculate_corner_bests_summary(
     preenchido, para a tela mostrar "--:--.---" em vez de repetir o PB com
     outro nome. Somar só os trechos de curva também não serve: eles cobrem as
     curvas, não a volta inteira, e o total seria bem menor que uma volta.
+
+    `pb_corner_times` evita reler o PB quando quem chama já tem esses tempos
+    (ver `CornerBestStore.pb_corner_times`).
     """
     pb_s = (float(pb_lap.lap_time_ms) / 1000.0) if (pb_lap and pb_lap.lap_time_ms > 0) else 0.0
     pb_str = pb_lap.lap_time_str if (pb_lap and pb_lap.lap_time_ms > 0) else "--:--.---"
@@ -406,15 +442,10 @@ def calculate_corner_bests_summary(
     if not bests or pb_s <= 0 or not corners or track_length <= 0:
         return vazio
 
-    pb_telem = library.load_telemetry(track, car, pb_lap)
-    if not pb_telem:
-        return vazio
-
-    pb_metrics: Dict[int, float] = {}
-    for m in ca.analyze_lap(pb_telem, corners, track_length):
-        sec = m.section_time
-        if sec and sec > 0 and m.corner:
-            pb_metrics[m.corner.index] = float(sec)
+    pb_metrics = pb_corner_times
+    if pb_metrics is None:
+        pb_metrics = corner_times_of_lap(
+            library.load_telemetry(track, car, pb_lap), corners, track_length)
     if not pb_metrics:
         return vazio
 

@@ -38,7 +38,7 @@ from core.live_coach import (
     MODE_PRACTICE, MODE_QUALIFY, MODE_RACE,
     CAUSE_BRAKE_EARLY, CAUSE_BRAKE_LATE, CAUSE_VMIN, CAUSE_THROTTLE,
     APPROACH_MIN_M, APPROACH_PREFERRED_LEAD_S, APPROACH_LEAD_S,
-    MIN_GAP_S, MAX_MEANINGFUL_LOSS_S, _decimos, _cue_text,
+    MIN_GAP_S, MAX_MEANINGFUL_LOSS_S, _decimos, _cue_text, _speech_s,
 )
 
 results = []
@@ -178,9 +178,12 @@ if disparos:
     # O gatilho é por TEMPO até a freada, não por distância: saindo de uma
     # curva lenta, 250 m de sobra seriam sete segundos, e o piloto esqueceria.
     lead_s = (ponto_freio - metro) / (250.0 / 3.6)
+    # E a frase tem de ACABAR antes da freada, com folga para reagir.
+    fala_s = _speech_s(adv.text)
     check("a antecedência é medida em SEGUNDOS de pista",
-          APPROACH_LEAD_S <= lead_s <= APPROACH_PREFERRED_LEAD_S + 0.4,
-          f"{lead_s:.1f}s de antecedência")
+          fala_s + 0.8 <= lead_s
+          <= max(APPROACH_PREFERRED_LEAD_S, fala_s + APPROACH_LEAD_S) + 0.4,
+          f"{lead_s:.1f}s de antecedência para {fala_s:.1f}s de frase")
     check("a dica diz o que fazer e quanto",
           "atrasa a freada" in adv.text and "20 metros" in adv.text, adv.text)
     # Pelo NÚMERO, não pelo nome próprio: é o que casa com a tabela curva a
@@ -200,10 +203,33 @@ for v in (100.0, 180.0, 280.0):
             leads[v] = (ponto_freio - metro) / (v / 3.6)
             break
 check("a antecedência em segundos é estável entre 100 e 280 km/h",
-      len(leads) == 3
-      and all(APPROACH_LEAD_S <= t <= APPROACH_PREFERRED_LEAD_S + 0.4
-              for t in leads.values()),
+      len(leads) == 3 and max(leads.values()) - min(leads.values()) <= 0.3,
       str({int(k): round(v, 1) for k, v in leads.items()}))
+
+# Frase curta sai mais tarde que frase longa: o que se garante é o fim dela
+curto, longo = fresh_coach(), fresh_coach()
+teach(curto, 1, loss_s=0.30, laps=1)
+curto.profiles[1].samples = 3
+teach(longo, 1, loss_s=0.30, laps=3)
+saida_da_dica = {}
+for nome_c, c in (("curta", curto), ("longa", longo)):
+    for metro in range(0, int(TRACK_LENGTH), 2):
+        saiu = c.update(state(metro), {}, now=metro * 0.1)
+        if saiu:
+            saida_da_dica[nome_c] = (metro, saiu[0].text)
+            break
+check("a frase longa sai antes da curta",
+      saida_da_dica["longa"][0] < saida_da_dica["curta"][0],
+      str(saida_da_dica))
+
+# Brecha que só apareceu em cima da hora: a versão curta ainda serve
+tarde = fresh_coach()
+teach(tarde, 1, loss_s=0.30)
+em_cima = tarde.update(state(ponto_freio - 200.0), {}, now=1.0)   # 2,9 s
+check("sem tempo para a frase completa, sai a ordem curta",
+      len(em_cima) == 1 and "chegando" in em_cima[0].text
+      and _speech_s(em_cima[0].text) < 2.9,
+      str([a.text for a in em_cima]))
 
 # Segunda volta: a dica pode sair de novo (uma por volta)
 coach._last_spoke_at = -999.0
@@ -597,6 +623,161 @@ trocou.set_track([ca.Corner(index=1, name="Outra", start=0.1, end=0.2)],
                  TRACK_LENGTH)
 check("trocar o mapa de curvas derruba o aprendizado antigo",
       trocou.profiles[1].samples == 0, str(trocou.profiles[1].samples))
+
+# O mapa refeito tem as MESMAS duas curvas, em outro lugar
+refeito = fresh_coach()
+teach(refeito, 1, loss_s=0.30)
+refeito.set_track([ca.Corner(1, "Ferradura", 0.28, 0.36, "L"), CORNERS[1]],
+                  TRACK_LENGTH)
+check("mesma quantidade de curvas em outro lugar também é mapa novo",
+      refeito.profiles[1].samples == 0 and not refeito.ref_metrics)
+mesmo = fresh_coach()
+teach(mesmo, 1, loss_s=0.30)
+mesmo.set_track([ca.Corner(c.index, c.name, c.start, c.end, c.direction)
+                 for c in CORNERS], TRACK_LENGTH)
+check("reaplicar o mesmo mapa preserva o aprendizado",
+      mesmo.profiles[1].samples == 3)
+
+
+# ---------------------------------------------------------------------------
+# 11. A pista é um círculo: Curva 1 e última curva
+# ---------------------------------------------------------------------------
+
+PRIMEIRA = ca.Corner(index=1, name="Primeira", start=0.02, end=0.05)    # 80-200 m
+ULTIMA = ca.Corner(index=2, name="Última", start=0.95, end=0.998)       # 3800-3992 m
+
+
+def coach_da_linha(brake_m=30.0, laps=1):
+    """Coach que já sabe que o piloto freia 20 m cedo na Curva 1."""
+    c = LiveCoach()
+    c.set_track([PRIMEIRA, ULTIMA], TRACK_LENGTH)
+    for _ in range(laps):
+        ref = metrics(PRIMEIRA, entry=0.0, exit_=3.0, brake_m=brake_m)
+        lap = metrics(PRIMEIRA, entry=0.0, exit_=3.3,
+                      brake_m=(brake_m - 20.0) % TRACK_LENGTH)
+        c.on_lap_completed([ca.CornerComparison(PRIMEIRA, lap, ref)])
+    c.profiles[1].samples = 3
+    return c
+
+
+def duas_voltas(c, tel=None, **kw):
+    """Fim de uma volta e começo da outra, a 250 km/h. `[(volta, metro, recado)]`."""
+    ouvidos = []
+    tel = tel or ({}, {})
+    for volta, metros in ((0, range(3000, 4000, 4)), (1, range(0, 1000, 4))):
+        for m in metros:
+            agora = ((volta * TRACK_LENGTH) + m) / (250.0 / 3.6)
+            for adv in c.update(state(float(m), **kw), tel[volta], now=agora):
+                ouvidos.append((volta, m, adv))
+    return ouvidos
+
+
+for brake_m, nome_caso in ((30.0, "logo depois da linha"),
+                           (3990.0, "antes da linha")):
+    c = coach_da_linha(brake_m)
+    causa = c.profiles[1].cause, round(c.profiles[1].cause_value)
+    check(f"freada {nome_caso}: a causa é 20 m cedo, e não 4 km",
+          causa == (CAUSE_BRAKE_EARLY, 20), str(causa))
+    ouvidos = duas_voltas(c)
+    check(f"freada {nome_caso}: a dica da Curva 1 sai na reta principal, uma vez",
+          len(ouvidos) == 1 and ouvidos[0][0] == 0 and ouvidos[0][1] > 3600
+          and ouvidos[0][2].key == "coach_cue:1",
+          str([(v, m, a.text) for v, m, a in ouvidos]))
+
+# A dica da Curva 1 é da volta que VAI começar: a cota da volta que está
+# acabando já pode ter sido gasta.
+c = coach_da_linha()
+c._lap.cues = 2
+check("a dica da Curva 1 não gasta a cota da volta que termina",
+      len(duas_voltas(c)) == 1 and c._lap.cues == 1)
+
+# Volta de saída do box: calado nela, mas a Curva 1 da volta lançada vale
+c = coach_da_linha()
+c.update(state(1000.0, in_pit_lane=True), {}, now=1.0)
+check("a volta de saída do box não apaga a dica da volta lançada",
+      [a.key for _, _, a in duas_voltas(c)] == ["coach_cue:1"])
+c = fresh_coach()
+teach(c, 1, loss_s=0.30)
+c.update(state(10.0, in_pit_lane=True), {}, now=1.0)
+na_saida = [a for m in range(20, 1100, 5)
+            for a in c.update(state(m), {}, now=100.0 + m * 0.1)]
+check("na volta de saída do box não sai dica de curva", not na_saida,
+      str([a.text for a in na_saida]))
+
+
+def volta_com_ultima_curva(section_s):
+    """Uma volta inteira em que a última curva levou `section_s`."""
+    ini, fim = ULTIMA.start_m(TRACK_LENGTH), ULTIMA.end_m(TRACK_LENGTH)
+    dist = [i * 4.0 for i in range(1001)]
+    times = [d / 60.0 if d <= ini
+             else ini / 60.0 + section_s * min(1.0, (d - ini) / (fim - ini))
+             for d in dist]
+    return {"distance": dist, "times": times, "speed": [200.0] * 1001,
+            "brake": [0.0] * 1001, "gas": [1.0] * 1001}
+
+
+c = LiveCoach()
+c.set_track([PRIMEIRA, ULTIMA], TRACK_LENGTH)
+melhor = metrics(ULTIMA, entry=0.0, exit_=4.0)
+c.on_lap_completed([ca.CornerComparison(ULTIMA, melhor, None)])
+nova = {"distance": [0.0, 4.0], "times": [0.0, 0.05], "speed": [200.0] * 2,
+        "brake": [0.0] * 2, "gas": [1.0] * 2}
+ouvidos = duas_voltas(c, (volta_com_ultima_curva(4.3), nova))
+check("o veredito da última curva sai depois da linha, medido na volta certa",
+      [(v, a.key) for v, _, a in ouvidos] == [(1, "coach_exit:2")]
+      and "3 décimos" in ouvidos[0][2].text,
+      str([(v, m, a.text) for v, m, a in ouvidos]))
+check("o veredito não precisa de volta de referência: o alvo próprio basta",
+      not c.ref_metrics and c.has_reference())
+
+
+# ---------------------------------------------------------------------------
+# 12. O que não se aprende, e como se fala
+# ---------------------------------------------------------------------------
+
+c = fresh_coach()
+teach(c, 1, loss_s=0.10)
+media = c.profiles[1].avg_loss_s
+teach(c, 1, loss_s=MAX_MEANINGFUL_LOSS_S + 2.0, laps=1)
+check("uma rodada não entra na média da curva",
+      c.profiles[1].avg_loss_s == media and c.profiles[1].samples == 3,
+      f"{media:.3f} -> {c.profiles[1].avg_loss_s:.3f}")
+
+c = fresh_coach()
+teach(c, 1, loss_s=0.40)
+teach(c, 1, loss_s=0.02, cause_offset_m=0.0, laps=1)
+perfil = c.profiles[1]
+check("acertou a freada: a causa antiga não é mais cobrada",
+      perfil.is_problem and perfil.cause == "" and perfil.streak == 0,
+      f"causa={perfil.cause!r} média={perfil.avg_loss_s:.2f}")
+
+ca.label_style = ca.CORNER_LABEL_NAME
+try:
+    falas = {}
+    for corner in CORNERS:
+        c = fresh_coach()
+        c.profiles[corner.index].avg_loss_s = 0.20
+        c.profiles[corner.index].samples = 3
+        fim = corner.end_m(TRACK_LENGTH)
+        for ganho in (0.25, -0.25):
+            c.reset_lap()
+            c._last_spoke_at = -999.0
+            ini = corner.start_m(TRACK_LENGTH)
+            dist = [i * 5.0 for i in range(801)]
+            tempo = [d / 60.0 if d <= ini else ini / 60.0
+                     + (6.0 + ganho) * min(1.0, (d - ini) / (fim - ini))
+                     for d in dist]
+            tel = {"distance": dist, "times": tempo, "speed": [120.0] * 801,
+                   "brake": [0.0] * 801, "gas": [1.0] * 801}
+            ditos = c.update(state(fim + 40.0), tel, now=50.0)
+            falas[(corner.name, ganho > 0)] = ditos[0].text if ditos else ""
+finally:
+    ca.label_style = ca.CORNER_LABEL_NUMBER
+check("'na Ferradura' e 'no Pinheirinho', na perda e no ganho",
+      "na Ferradura" in falas[("Ferradura", True)]
+      and "na Ferradura" in falas[("Ferradura", False)]
+      and "no Pinheirinho" in falas[("Pinheirinho", True)]
+      and "no Pinheirinho" in falas[("Pinheirinho", False)], str(falas))
 
 
 print()

@@ -1,14 +1,16 @@
+import bisect
 import json
 import os
-import copy
 from datetime import datetime
 from typing import Optional, List
 
+from core.corner_bests import CornerBestStore
 from core.models import TelemetryState
 from core.lap_library import (
     LapLibrary, LapRecord, RetentionPolicy, clean_name, compact_telemetry,
-    read_json_file, write_json_gzip_atomic,
+    read_json_file, write_bytes_atomic, write_json_gzip_atomic,
 )
+from core.paths import get_app_dir
 
 
 # ---------------------------------------------------------------------------
@@ -23,42 +25,19 @@ def _write_json_atomic(path: str, data: dict) -> bool:
     Sem isso, fechar o jogo ou o app no meio de uma gravação deixa o arquivo
     truncado — e um ghost truncado derrubava o dashboard ao entrar na pista.
     """
-    tmp_path = f"{path}.tmp"
-    try:
-        with open(tmp_path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, separators=(',', ':'))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-        return True
-    except OSError as e:
-        print(f"[SessionManager] Falha ao salvar {os.path.basename(path)}: {e}")
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
-        return False
+    blob = json.dumps(data, separators=(',', ':')).encode("utf-8")
+    return write_bytes_atomic(path, blob)
 
 
 def _read_json_safe(path: str):
     """
-    Lê um JSON tolerando arquivo corrompido/truncado.
+    Lê um JSON do próprio app, tolerando arquivo corrompido/truncado.
 
     Retorna None em caso de falha (o chamador decide o fallback) e renomeia
     o arquivo problemático para *.corrupt, para não tentar lê-lo de novo em
     cada volta nem perder o material caso você queira investigar.
     """
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except (OSError, ValueError, UnicodeDecodeError) as e:
-        print(f"[SessionManager] Arquivo inválido, ignorando: {path} ({e})")
-        try:
-            os.replace(path, f"{path}.corrupt")
-        except OSError:
-            pass
-        return None
+    return read_json_file(path, quarantine_corrupt=True)
 
 
 def parse_lap_time_ms(t_str: str) -> int:
@@ -67,7 +46,13 @@ def parse_lap_time_ms(t_str: str) -> int:
         "m:ss.mmm"  — o que os providers enviam (ex: "1:23.456")
         "m:ss:mmm"  — formato legado, com três dois-pontos
     Devolve 0 para vazio, "--:--.---" ou qualquer coisa que não dê para ler.
+
+    O que vem depois do ponto é FRAÇÃO de segundo, não um inteiro: em
+    "1:23.5" são 500 ms, e não 5.
     """
+    def fracao_ms(texto: str) -> int:
+        return int(texto.ljust(3, "0")[:3])
+
     try:
         if not t_str or t_str.startswith("-"):
             return 0
@@ -76,16 +61,15 @@ def parse_lap_time_ms(t_str: str) -> int:
             parts = min_sec.split(":")
             minutes = int(parts[0]) if len(parts) >= 2 else 0
             seconds = int(parts[-1])
-            return (minutes * 60 * 1000) + (seconds * 1000) + int(millis)
+            return (minutes * 60 * 1000) + (seconds * 1000) + fracao_ms(millis)
         parts = t_str.split(":")
         if len(parts) == 3:
-            return (int(parts[0]) * 60 * 1000) + (int(parts[1]) * 1000) + int(parts[2])
+            return ((int(parts[0]) * 60 * 1000) + (int(parts[1]) * 1000)
+                    + fracao_ms(parts[2]))
     except (ValueError, IndexError):
         pass
     return 0
 
-
-from core.paths import get_app_dir
 
 #: Quantos quadros esperar pelo tempo oficial da volta depois de cruzar a linha.
 #: O AC zera o cronômetro da volta na hora, mas só publica o iLastTime alguns
@@ -99,12 +83,40 @@ LAP_TIME_WAIT_FRAMES = 45
 MIN_LAP_POINTS = 20
 MIN_LAP_SPAN_S = 5.0
 
+#: Teto de amostras de uma volta em andamento: 20 minutos a 60 Hz, o dobro de
+#: uma volta lenta em Nordschleife.
+MAX_LAP_SAMPLES = 72_000
+
 #: A partir de quantas rodas fora da pista a volta deixa de ser "limpa".
 #: É a mesma régua que o Assetto Corsa usa para invalidar hotlap: com duas
 #: rodas na zebra você ainda está na pista, com três você cortou.
 #: Volta inválida continua sendo gravada e aparece no histórico — ela só não
 #: pode virar Personal Best nem referência.
 INVALIDATING_TYRES_OUT = 3
+
+#: Quanto o cronômetro do último quadro pode faltar para o tempo oficial numa
+#: volta que terminou de verdade. Um quadro a 60 Hz são 17 ms; a folga cobre
+#: a leitura que atrasou alguns quadros em cima da linha.
+SAME_LAP_TIME_TOLERANCE_S = 0.15
+
+#: Rodas na ordem em que o jogo as entrega.
+WHEELS = ("fl", "fr", "rl", "rr")
+
+#: Chaves dos canais de pneu, por roda. Prontas aqui porque são lidas a 60 Hz.
+_TYRE_KEYS = tuple((f"tyre_wear_{w}", f"tyre_temp_{w}", f"tyre_press_{w}")
+                   for w in WHEELS)
+
+#: Todo canal gravado por volta. É a ÚNICA lista: o dicionário da volta atual,
+#: o ghost vazio e a volta ideal saem dela, então um canal novo entra aqui e
+#: aparece nos três.
+LAP_CHANNELS = (
+    "times", "distance", "speed", "gas", "brake", "sector", "rpm", "gear",
+    "steer", "delta", "car_x", "car_z", "abs_intervention", "tc_intervention",
+    "g_lat", "g_lon", "clutch", "fuel",
+    *(f"tyre_wear_{w}" for w in WHEELS),
+    *(f"tyre_temp_{w}" for w in WHEELS),
+    *(f"tyre_press_{w}" for w in WHEELS),
+)
 
 
 def ms_to_str(ms: int) -> str:
@@ -135,7 +147,7 @@ def _read_ideal_ghost(folder_path: str):
     """Lê a volta ideal, comprimida ou no formato antigo. None se não houver."""
     path, legacy = _ideal_ghost_paths(folder_path)
     if os.path.exists(path):
-        return read_json_file(path)
+        return read_json_file(path, quarantine_corrupt=True)
     if os.path.exists(legacy):
         return _read_json_safe(legacy)
     return None
@@ -159,6 +171,90 @@ def _write_ideal_ghost(folder_path: str, data: dict) -> bool:
             print(f"[SessionManager] Volta ideal migrada, mas o arquivo antigo "
                   f"continua lá: {e}")
     return True
+
+
+def _ideal_time_str(sector_times_ms: list, sector_count: int = 3) -> str:
+    """
+    Tempo da volta ideal, ou "" enquanto faltar algum setor.
+
+    Somar só os setores conhecidos dava uma "volta ideal" de 31 segundos na
+    primeira volta do dia.
+    """
+    n = max(1, min(3, int(sector_count or 3)))
+    if any(t <= 0 for t in sector_times_ms[:n]):
+        return ""
+    total = sum(sector_times_ms)
+    return f"{total // 60000}:{(total % 60000) // 1000:02d}.{total % 1000:03d}"
+
+
+#: Quanto do setor a telemetria precisa cobrir para poder ser costurada.
+MIN_SECTOR_COVERAGE = 0.9
+
+
+def _sector_piece(telemetry: dict, sector: int, sector_time_ms: int = 0):
+    """
+    Amostras de um setor, todas as que os canais tiverem, ou None.
+
+    Pega o maior trecho CONTÍNUO com aquele número: o jogo às vezes troca o
+    índice um quadro depois da linha, e esse quadro solto (setor 3 no metro
+    zero) desordenaria a costura.
+
+    Com `sector_time_ms`, exige que as amostras cubram o setor inteiro.
+    """
+    sectors = telemetry.get("sector") or []
+    melhor = (0, 0)
+    inicio = None
+    for i in range(len(sectors) + 1):
+        dentro = i < len(sectors) and sectors[i] == sector
+        if dentro and inicio is None:
+            inicio = i
+        elif not dentro and inicio is not None:
+            if i - inicio > melhor[1] - melhor[0]:
+                melhor = (inicio, i)
+            inicio = None
+    a, b = melhor
+    times = telemetry.get("times") or []
+    if b - a < 2 or len(times) != len(sectors):
+        return None
+    if sector_time_ms > 0 and (times[b - 1] - times[a]) * 1000.0 < (
+            MIN_SECTOR_COVERAGE * sector_time_ms):
+        return None
+    return {canal: valores[a:b] for canal, valores in telemetry.items()
+            if isinstance(valores, list) and len(valores) == len(sectors)}
+
+
+def _stitch_sectors(pieces: dict, sector_times_ms: list) -> dict:
+    """
+    Junta os trechos de voltas DIFERENTES num relógio só.
+
+    Cada trecho traz o cronômetro da volta de onde veio. Colados crus, o setor 2
+    podia começar antes de o setor 1 terminar, e o delta contra a volta ideal
+    dava saltos na divisa. Aqui cada setor começa na soma dos melhores tempos
+    anteriores.
+
+    Canal que falta em algum dos trechos (volta ideal de versão antiga) fica de
+    fora até os três setores terem sido refeitos: completar com zero viraria um
+    combustível ou uma pressão que ninguém mediu.
+    """
+    presentes = [(s, pieces[s]) for s in sorted(pieces) if pieces[s]]
+    if not presentes:
+        return {canal: [] for canal in LAP_CHANNELS}
+    canais = [c for c in presentes[0][1] if all(c in p for _, p in presentes)]
+    out = {c: [] for c in canais}
+    for s, piece in presentes:
+        comeco = sum(sector_times_ms[:s]) / 1000.0
+        # O setor 1 conta desde a linha; nos outros, a primeira amostra É o
+        # instante em que o setor abriu.
+        origem = piece["times"][0] if s > 0 else 0.0
+        distances = piece.get("distance") or [0.0] * len(piece["times"])
+        ordem = sorted(range(len(distances)), key=distances.__getitem__)
+        for c in canais:
+            valores = piece[c]
+            if c == "times":
+                out[c].extend(round(valores[i] - origem + comeco, 3) for i in ordem)
+            else:
+                out[c].extend(valores[i] for i in ordem)
+    return out
 
 
 def _is_plausible_lap(lap_data: dict) -> bool:
@@ -203,6 +299,9 @@ class SessionManager:
         #: alguém pede aquela volta (ver core/lap_library.py).
         self.library = library or LapLibrary(data_dir=self.data_dir,
                                             retention=retention)
+        #: Melhores passagens por curva. Um só para o app: ele lembra os tempos
+        #: de curva do PB entre um resumo e outro.
+        self.corner_store = CornerBestStore(self.library)
 
         #: Identificador desta sessão, usado para agrupar as voltas no catálogo
         self.session_id = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -236,7 +335,11 @@ class SessionManager:
         #: quadro anterior — comparar por `id()` dos dicionários não serve,
         #: porque o CPython reaproveita o id de um objeto já coletado.
         self.ghosts_revision = 0
-        
+        #: (pista, carro) da volta ideal que está em memória, e se ela tem
+        #: mudança ainda não gravada em disco
+        self._ideal_key = ("", "")
+        self._ideal_dirty = False
+
         self._last_time = ""
         self._best_time = ""
         self._last_sector_index = 0
@@ -260,22 +363,20 @@ class SessionManager:
         self.last_completed_sector_times = [0, 0, 0]
         self.last_completed_lap_time_str = ""
         self.current_reference_sector_ms = [0, 0, 0]
-        
+        #: Últimos deltas calculados com o carro andando: (geral, s1, s2, s3)
+        self._last_deltas = (0.0, 0.0, 0.0, 0.0)
+
     def _empty_ghost(self):
         return {
             "metadata": {
                 "track": "", "car": "", "lap_time_str": "", 
                 "sector_times_ms": [0, 0, 0], "timestamp": ""
             },
-            "telemetry": {
-                "times": [], "distance": [], "speed": [], "gas": [], "brake": [], "sector": [], "rpm": [], "gear": [], "steer": [], "delta": [], "car_x": [], "car_z": [], "abs_intervention": [], "tc_intervention": [], "g_lat": [], "clutch": []
-            }
+            "telemetry": {canal: [] for canal in LAP_CHANNELS},
         }
-        
+
     def reset_current_lap(self):
-        self.current_lap_data = {
-            "times": [], "distance": [], "speed": [], "gas": [], "brake": [], "sector": [], "rpm": [], "gear": [], "steer": [], "delta": [], "car_x": [], "car_z": [], "abs_intervention": [], "tc_intervention": [], "g_lat": [], "clutch": []
-        }
+        self.current_lap_data = {canal: [] for canal in LAP_CHANNELS}
         self.current_sector_times = [0, 0, 0]
 
     # Nomes que indicam que o bloco estático do jogo ainda não foi lido
@@ -307,6 +408,16 @@ class SessionManager:
         escolhido pela UI para servir de base ao Delta Geral e aos deltas de setor.
         Se None, usa o session_best_lap_ghost (comportamento padrão).
         """
+        if state.is_paused or state.is_replay:
+            # Pausado, o jogo repete o mesmo quadro; em replay, ele entrega a
+            # telemetria de uma volta que já aconteceu. Gravar qualquer um dos
+            # dois enche a volta atual de pontos que o piloto não deu agora.
+            # Os deltas da tela ficam congelados no último valor, em vez de
+            # zerarem a cada ESC.
+            (state.delta_time, state.s1_delta,
+             state.s2_delta, state.s3_delta) = self._last_deltas
+            return
+
         if reference_ghost is None:
             reference_ghost = self.session_best_lap_ghost
 
@@ -314,8 +425,6 @@ class SessionManager:
 
         # Exposto para a UI calcular os deltas de setor sem duplicar a lógica de seleção
         self.current_reference_sector_ms = reference_ghost.get("metadata", {}).get("sector_times_ms", [0, 0, 0])
-
-        parse_time_to_ms = parse_lap_time_ms
 
         # Primeiro quadro da sessão: absorve o que o jogo já traz sem tratar
         # como volta concluída. Sem isso, o tempo de uma volta feita ANTES do
@@ -328,8 +437,10 @@ class SessionManager:
             self._last_lap_number = state.lap_number
             self._last_sector_index = state.sector_index
 
-        time_sec = parse_time_to_ms(state.current_time) / 1000.0
-        time_ms = int(time_sec * 1000)
+        # O inteiro vem primeiro e o float sai dele: `int(1.001 * 1000)` é
+        # 1000, e o setor fechava com 1 ms a menos.
+        time_ms = parse_lap_time_ms(state.current_time)
+        time_sec = time_ms / 1000.0
 
         # --- Validade da volta em andamento ---
         # No box e no pit lane o jogo reporta as quatro rodas fora, o que
@@ -361,7 +472,6 @@ class SessionManager:
 
         if (best_times and best_distances and len(best_times) == len(best_distances)
                 and state.distance_traveled > 0 and time_sec > 0 and ref_covers_here):
-            import bisect
             idx = bisect.bisect_left(best_distances, state.distance_traveled)
 
             if idx == 0:
@@ -389,11 +499,16 @@ class SessionManager:
             if closed_sector == 0:
                 self._current_sector_0_ms = time_ms
                 self.current_sector_times[0] = self._current_sector_0_ms
-            elif closed_sector == 1:
-                self._current_sector_1_ms = time_ms - self._current_sector_0_ms
+            elif closed_sector == 1 and self._current_sector_0_ms > 0:
+                # Sem o S1 (app aberto no meio do setor 2) não há o que
+                # descontar: o "S2" sairia com o tempo da volta até ali.
+                self._current_sector_1_ms = max(0, time_ms - self._current_sector_0_ms)
                 self.current_sector_times[1] = self._current_sector_1_ms
-                
-            self._update_ideal_lap(state, closed_sector, self.current_sector_times[closed_sector])
+
+            # Voltar para trás (teleporte ao box, restart) não FECHA setor
+            if state.sector_index == closed_sector + 1:
+                self._update_ideal_lap(state, closed_sector,
+                                       self.current_sector_times[closed_sector])
             self._last_sector_index = state.sector_index
 
         # Deltas de setor no estado: setor ainda não fechado fica 0.0. O
@@ -412,6 +527,8 @@ class SessionManager:
                 self.current_reference_sector_ms) else 0
             delta = (feito - ref) / 1000.0 if feito > 0 and ref > 0 else 0.0
             setattr(state, f"s{i + 1}_delta", round(delta, 3))
+        self._last_deltas = (state.delta_time, state.s1_delta,
+                             state.s2_delta, state.s3_delta)
 
         # 2. Checa Fim da Volta
         #
@@ -447,9 +564,11 @@ class SessionManager:
                 # Tempo oficial chegou: finaliza com o número certo
                 self._finish_lap_close(state, state.last_time)
             elif self._pending_lap["frames"] >= LAP_TIME_WAIT_FRAMES:
-                # O jogo não publicou nada; finaliza com o que existe para não
-                # perder a telemetria da volta
-                self._finish_lap_close(state, state.last_time)
+                # O jogo não publicou tempo novo: volta abortada ou reiniciada.
+                # `state.last_time` aqui é o da volta ANTERIOR — usá-lo dava a
+                # uma volta interrompida o tempo de outra, e ela podia até
+                # virar referência.
+                self._finish_lap_close(state, self._repeated_official_time(state))
         elif self._fuel_at_lap_start < 0 and state.fuel > 0:
             # Initialize on first valid frame
             self._fuel_at_lap_start = state.fuel
@@ -457,26 +576,45 @@ class SessionManager:
         self._last_lap_number = state.lap_number
 
         # Grava dados da telemetria da volta atual
-        self.current_lap_data["times"].append(time_sec)
-        self.current_lap_data["distance"].append(state.distance_traveled)
-        self.current_lap_data["speed"].append(state.speed_kmh)
-        self.current_lap_data["gas"].append(state.gas)
-        self.current_lap_data["brake"].append(state.brake)
-        self.current_lap_data["sector"].append(state.sector_index)
-        self.current_lap_data["rpm"].append(state.rpm)
+        lap = self.current_lap_data
+        if (lap["times"] and lap["times"][-1] == time_sec
+                and lap["distance"][-1] == state.distance_traveled):
+            # Carro parado no box com o cronômetro zerado (ou o mesmo quadro do
+            # jogo lido duas vezes): não há ponto novo a guardar.
+            return
+        if len(lap["times"]) >= MAX_LAP_SAMPLES:
+            # Parado na pista com o cronômetro correndo a volta cresceria sem
+            # fim. Metade das amostras mantém o traçado inteiro.
+            for canal, valores in lap.items():
+                lap[canal] = valores[::2]
+        lap["times"].append(time_sec)
+        lap["distance"].append(state.distance_traveled)
+        lap["speed"].append(state.speed_kmh)
+        lap["gas"].append(state.gas)
+        lap["brake"].append(state.brake)
+        lap["sector"].append(state.sector_index)
+        lap["rpm"].append(state.rpm)
         # Bruto do jogo (0 = ré, 1 = neutro, 2 = primeira). O engenheiro usa
         # este canal para comparar a marcha do ápice com a da referência.
-        self.current_lap_data["gear"].append(state.gear)
-        self.current_lap_data["steer"].append(state.steer_angle)
-        self.current_lap_data["delta"].append(state.delta_time)
-        self.current_lap_data["car_x"].append(state.car_x)
-        self.current_lap_data["car_z"].append(state.car_z)
-        self.current_lap_data["abs_intervention"].append(state.abs_intervention)
-        self.current_lap_data["tc_intervention"].append(state.tc_intervention)
-        # Canal usado pela Análise Curva a Curva para detectar curvas quando a
-        # pista ainda não tem mapeamento manual (|G lat| > 0.4g).
-        self.current_lap_data["g_lat"].append(state.g_lat)
-        self.current_lap_data["clutch"].append(getattr(state, "clutch", 0.0))
+        lap["gear"].append(state.gear)
+        lap["steer"].append(state.steer_angle)
+        lap["delta"].append(state.delta_time)
+        lap["car_x"].append(state.car_x)
+        lap["car_z"].append(state.car_z)
+        lap["abs_intervention"].append(state.abs_intervention)
+        lap["tc_intervention"].append(state.tc_intervention)
+        # `g_lat` detecta curva em pista sem mapeamento manual (|G lat| > 0.4g);
+        # com `g_lon` ele fecha o círculo de aderência e vai para o MoTeC.
+        lap["g_lat"].append(state.g_lat)
+        lap["g_lon"].append(state.g_lon)
+        lap["clutch"].append(state.clutch)
+        # Combustível e pneus: é deles que sai a análise de stint. Sem estes
+        # canais ela não tinha o que medir em volta nenhuma.
+        lap["fuel"].append(state.fuel)
+        for i, (k_wear, k_temp, k_press) in enumerate(_TYRE_KEYS):
+            lap[k_wear].append(state.tyre_wear[i])
+            lap[k_temp].append(state.tyre_temp[i])
+            lap[k_press].append(state.tyre_pressure[i])
 
     def _detect_new_session(self, state: TelemetryState) -> bool:
         """
@@ -536,6 +674,7 @@ class SessionManager:
         volta *da sessão*, que é o que o piloto compara com o que está fazendo
         agora.
         """
+        self.flush_ideal_lap()
         self.session_id = datetime.now().strftime("%Y%m%d-%H%M%S")
         self.session_index += 1
         if session_type:
@@ -588,6 +727,10 @@ class SessionManager:
             # já está contando a volta nova
             "lap_number": self._last_lap_number or getattr(state, "lap_number", 0),
             "frames": 0,
+            # O contador do jogo andou para a FRENTE? Só acontece em volta
+            # completada; restart volta ou fica onde estava.
+            "counter_advanced": (self._last_lap_number > 0
+                                 and state.lap_number == self._last_lap_number + 1),
             # A validade tem que ser fotografada AQUI: a volta nova já começa
             # a acumular rodas fora no quadro seguinte, e o tempo oficial (que
             # é quem finaliza a volta antiga) só chega dezenas de ms depois.
@@ -606,6 +749,23 @@ class SessionManager:
         # A volta nova já começa "no box" se o carro ainda está no pit lane:
         # é o caso da volta de saída, que não pode virar referência.
         self._lap_touched_pits = bool(state.in_pit or state.in_pit_lane)
+
+    def _repeated_official_time(self, state: TelemetryState) -> str:
+        """
+        Tempo da volta pendente quando o jogo não publicou um tempo NOVO.
+
+        Quase sempre "" (volta abortada). A exceção é repetir o tempo da volta
+        anterior no milésimo: o iLastTime não muda e parece que nada chegou.
+        Só vale quando o jogo contou a volta E o cronômetro do último quadro
+        bate com esse tempo.
+        """
+        pending = self._pending_lap or {}
+        times = (pending.get("data") or {}).get("times") or []
+        oficial_s = parse_lap_time_ms(state.last_time) / 1000.0
+        if (pending.get("counter_advanced") and times and oficial_s > 0
+                and 0.0 <= oficial_s - times[-1] <= SAME_LAP_TIME_TOLERANCE_S):
+            return state.last_time
+        return ""
 
     def _finish_lap_close(self, state: TelemetryState, lap_time_str: str):
         """
@@ -628,10 +788,12 @@ class SessionManager:
         self.last_completed_sector_times = list(sector_times)
         self.last_completed_lap_time_str = lap_time_str
 
-        self._update_ideal_lap(state, 2, sector_times[2], lap_data=lap_data)
-
         valid = (pending.get("tyres_out_max", 0) < INVALIDATING_TYRES_OUT
                  and not pending.get("had_penalty", False))
+
+        self._update_ideal_lap(state, 2, sector_times[2], lap_data=lap_data,
+                               valid=valid,
+                               pit_lap=pending.get("touched_pits", False))
 
         self.save_lap(state, lap_time_str=lap_time_str, lap_data=lap_data,
                       sector_times=sector_times, lap_number=pending["lap_number"],
@@ -640,101 +802,98 @@ class SessionManager:
         if lap_time_str not in ("", "--:--.---"):
             self._last_time = lap_time_str
 
-    def _update_ideal_lap(self, state: TelemetryState, closed_sector: int,
-                          new_sector_time_ms: int, lap_data: dict = None):
-        if closed_sector < 0 or closed_sector > 2 or new_sector_time_ms <= 0:
+    # -----------------------------------------------------------------------
+    # Volta ideal: os melhores setores costurados
+    # -----------------------------------------------------------------------
+
+    def _ideal_for(self, track: str, car: str) -> dict:
+        """
+        Volta ideal da combinação, em memória.
+
+        O disco é lido uma vez por pista/carro. Reler e descomprimir o arquivo a
+        cada setor fechado acontecia na thread da interface, com o carro andando.
+        """
+        if self._ideal_key != (track, car):
+            self.flush_ideal_lap()
+            loaded = _read_ideal_ghost(self.library.folder_for(track, car))
+            ok = (isinstance(loaded, dict) and isinstance(loaded.get("metadata"), dict)
+                  and isinstance(loaded.get("telemetry"), dict))
+            self.ideal_lap_ghost = loaded if ok else self._empty_ghost()
+            self._ideal_key = (track, car)
+            self.ghosts_revision += 1
+        return self.ideal_lap_ghost
+
+    def flush_ideal_lap(self) -> None:
+        """
+        Grava a volta ideal se ela mudou desde a última gravação.
+
+        Os setores 1 e 2 fecham no meio da volta e só marcam a pendência; o
+        arquivo é escrito quando a volta é salva, na troca de sessão e ao fechar
+        o app.
+        """
+        if not self._ideal_dirty:
             return
-            
+        self._ideal_dirty = False
+        folder = self.library.folder_for(*self._ideal_key)
+        os.makedirs(folder, exist_ok=True)
+        _write_ideal_ghost(folder, self.ideal_lap_ghost)
+
+    def _update_ideal_lap(self, state: TelemetryState, closed_sector: int,
+                          new_sector_time_ms: int, lap_data: dict = None,
+                          valid: bool = None, pit_lap: bool = None):
+        """
+        Troca o trecho da volta ideal se este setor foi o melhor até agora.
+
+        `valid` e `pit_lap` são os da volta que fechou. No meio da volta (S1 e
+        S2) eles saem do que foi visto até aqui: setor feito cortando a pista ou
+        saindo do box não é tempo que se consiga repetir.
+        """
+        if closed_sector not in (0, 1, 2) or new_sector_time_ms <= 0:
+            return
+        if valid is None:
+            valid = (self._lap_tyres_out_max < INVALIDATING_TYRES_OUT
+                     and not self._lap_had_penalty)
+        if pit_lap is None:
+            pit_lap = self._lap_touched_pits
+        if not valid or pit_lap:
+            return
+
         track, car = self._clean_folder_names(state.track_name.strip(), state.car_name.strip())
         if not self._is_identified(track, car):
             return
-        folder_path = os.path.join(self.data_dir, track, car)
 
-        ideal_data = self._empty_ghost()
-        loaded = _read_ideal_ghost(folder_path)
-        if loaded is not None and "metadata" in loaded and "telemetry" in loaded:
-            ideal_data = loaded
+        ideal = self._ideal_for(track, car)
+        st = list(ideal["metadata"].get("sector_times_ms") or [])[:3]
+        st += [0] * (3 - len(st))
+        if st[closed_sector] and new_sector_time_ms >= st[closed_sector]:
+            return
 
-        ideal_sector_times = ideal_data["metadata"].get("sector_times_ms", [0, 0, 0])
-        best_recorded_time = ideal_sector_times[closed_sector]
-        
-        # Se for o primeiro registro ou se o novo tempo for menor (mais rápido)
-        if best_recorded_time == 0 or new_sector_time_ms < best_recorded_time:
-            print(f"NOVO THEORETICAL BEST para Setor {closed_sector}: {new_sector_time_ms}ms")
-            ideal_sector_times[closed_sector] = new_sector_time_ms
-            ideal_data["metadata"]["sector_times_ms"] = ideal_sector_times
-            ideal_data["metadata"]["track"] = track
-            ideal_data["metadata"]["car"] = car
-            ideal_data["metadata"]["timestamp"] = datetime.now().isoformat()
-            
-            # Calcula o tempo total da volta ideal (soma dos melhores setores)
-            total_ideal_ms = sum(ideal_sector_times)
-            if total_ideal_ms > 0:
-                m = int(total_ideal_ms // 60000)
-                s = int((total_ideal_ms % 60000) // 1000)
-                ms = int(total_ideal_ms % 1000)
-                ideal_data["metadata"]["lap_time_str"] = f"{m}:{s:02d}.{ms:03d}"
-            
-            # SPLICING (Costura) da Telemetria
-            # Manter os pontos que NÃO são do closed_sector
-            new_telemetry = {"times": [], "distance": [], "speed": [], "gas": [], "brake": [], "sector": [], "rpm": [], "gear": [], "steer": [], "delta": [], "car_x": [], "car_z": [], "g_lat": []}
-            
-            # Copia os dados do ideal antigo que pertencem aos outros setores
-            old_t = ideal_data["telemetry"]
-            for i in range(len(old_t.get("times", []))):
-                if old_t["sector"][i] != closed_sector:
-                    new_telemetry["times"].append(old_t["times"][i])
-                    new_telemetry["distance"].append(old_t.get("distance", [0.0]*len(old_t["times"]))[i])
-                    new_telemetry["speed"].append(old_t["speed"][i])
-                    new_telemetry["gas"].append(old_t["gas"][i])
-                    new_telemetry["brake"].append(old_t["brake"][i])
-                    new_telemetry["sector"].append(old_t["sector"][i])
-                    new_telemetry["rpm"].append(old_t.get("rpm", [0]*len(old_t["times"]))[i])
-                    new_telemetry["gear"].append(old_t.get("gear", [0]*len(old_t["times"]))[i])
-                    new_telemetry["steer"].append(old_t.get("steer", [0.0]*len(old_t["times"]))[i])
-                    new_telemetry["delta"].append(old_t.get("delta", [0.0]*len(old_t["times"]))[i])
-                    new_telemetry["car_x"].append(old_t.get("car_x", [0.0]*len(old_t["times"]))[i])
-                    new_telemetry["car_z"].append(old_t.get("car_z", [0.0]*len(old_t["times"]))[i])
-                    new_telemetry["g_lat"].append(old_t.get("g_lat", [0.0]*len(old_t["times"]))[i])
+        piece = _sector_piece(lap_data if lap_data is not None else self.current_lap_data,
+                              closed_sector, new_sector_time_ms)
+        if piece is None:
+            return      # app aberto no meio do setor: o tempo vale, o traçado não
 
-            # Injeta os dados da volta que fechou o setor. No fim da volta essa
-            # não é mais a volta atual (que já começou limpa), e sim a que
-            # acabou de ser separada — por isso `lap_data`.
-            curr_t = lap_data if lap_data is not None else self.current_lap_data
-            for i in range(len(curr_t["times"])):
-                if curr_t["sector"][i] == closed_sector:
-                    new_telemetry["times"].append(curr_t["times"][i])
-                    new_telemetry["distance"].append(curr_t["distance"][i])
-                    new_telemetry["speed"].append(curr_t["speed"][i])
-                    new_telemetry["gas"].append(curr_t["gas"][i])
-                    new_telemetry["brake"].append(curr_t["brake"][i])
-                    new_telemetry["sector"].append(curr_t["sector"][i])
-                    new_telemetry["rpm"].append(curr_t["rpm"][i])
-                    new_telemetry["gear"].append(curr_t.get("gear", [0]*len(curr_t["times"]))[i])
-                    new_telemetry["steer"].append(curr_t["steer"][i])
-                    new_telemetry["delta"].append(curr_t["delta"][i])
-                    new_telemetry["car_x"].append(curr_t["car_x"][i])
-                    new_telemetry["car_z"].append(curr_t["car_z"][i])
-                    new_telemetry["g_lat"].append(curr_t["g_lat"][i])
+        print(f"NOVO THEORETICAL BEST para Setor {closed_sector}: {new_sector_time_ms}ms")
+        st[closed_sector] = new_sector_time_ms
 
-            # Reordenar por tempo (times)
-            if len(new_telemetry["times"]) > 0:
-                sorted_indices = sorted(range(len(new_telemetry["times"])), key=lambda k: new_telemetry["times"][k])
-                for key in new_telemetry.keys():
-                    new_telemetry[key] = [new_telemetry[key][i] for i in sorted_indices]
-                    
-            # Mesmo arredondamento das voltas do catálogo. A volta ideal é
-            # sintética e fica num arquivo próprio (não entra no catálogo,
-            # porque ninguém a deu), mas ela tem o tamanho de uma volta
-            # inteira: gravada crua, ocupava quase 2 MB — dez vezes mais que
-            # a volta de verdade que a originou.
-            ideal_data["telemetry"] = compact_telemetry(new_telemetry)
-            self.ideal_lap_ghost = ideal_data
-            self.ghosts_revision += 1
+        # Só o trecho novo precisa ser arredondado: os outros já foram
+        pieces = {s: _sector_piece(ideal["telemetry"], s) for s in range(3)}
+        pieces[closed_sector] = compact_telemetry(piece)
 
-            os.makedirs(folder_path, exist_ok=True)
-            _write_ideal_ghost(folder_path, ideal_data)
- 
+        meta = dict(ideal["metadata"])
+        meta.update({
+            "track": track, "car": car,
+            "sector_times_ms": st,
+            "timestamp": datetime.now().isoformat(),
+            "lap_time_str": _ideal_time_str(st, getattr(state, "sector_count", 3)),
+        })
+        # Dicionário novo, e não o antigo alterado: quem guardou a referência
+        # (o cache da interface) continua com uma volta coerente em mãos.
+        self.ideal_lap_ghost = {"metadata": meta,
+                                "telemetry": _stitch_sectors(pieces, st)}
+        self.ghosts_revision += 1
+        self._ideal_dirty = True
+
     def save_lap(self, state: TelemetryState, manual=False, lap_time_str: str = None,
                  lap_data: dict = None, sector_times: list = None,
                  lap_number: int = None, valid: bool = True,
@@ -759,6 +918,7 @@ class SessionManager:
             sector_times = self.current_sector_times
         if len(lap_data["times"]) == 0:
             return None
+        self.flush_ideal_lap()
         track, car = self._clean_folder_names(state.track_name.strip(), state.car_name.strip())
         if not self._is_identified(track, car):
             print("[SessionManager] Volta descartada: pista/carro ainda não identificados "
@@ -795,7 +955,10 @@ class SessionManager:
             pit_lap=pit_lap,
             manual=manual,
             extra_metadata={"track_length": getattr(state, "track_length", 0.0),
-                            "session_type": self.session_type},
+                            "session_type": self.session_type,
+                            # Sem o giro máximo do carro não há como julgar
+                            # depois se uma troca de marcha foi cedo demais
+                            "max_rpm": float(getattr(state, "max_rpm", 0.0) or 0.0)},
         )
         if record is None:
             return None
@@ -842,8 +1005,13 @@ class SessionManager:
                                  and valid and not pit_lap)
 
         if is_reference_material:
-            ghost = {"metadata": copy.deepcopy(self.completed_laps[-1]["metadata"]),
-                     "telemetry": copy.deepcopy(lap_data)}
+            # Cópia rasa basta: a lista de pontos de uma volta fechada não muda
+            # mais. Só a gravação manual pega a volta AINDA em andamento, e aí
+            # os canais precisam parar de crescer aqui dentro.
+            telemetry = ({c: list(v) for c, v in lap_data.items()}
+                         if lap_data is self.current_lap_data else lap_data)
+            meta = self.completed_laps[-1]["metadata"]
+            ghost = {"metadata": dict(meta), "telemetry": telemetry}
 
             session_best_str = self.session_best_lap_ghost["metadata"].get("lap_time_str", "")
             session_best_ms = ((parse_lap_time_ms(session_best_str) or 9999999)
@@ -859,7 +1027,8 @@ class SessionManager:
             pb_ms = (parse_lap_time_ms(pb_str) or 9999999) if pb_str else 9999999
             if current_lap_ms < pb_ms:
                 self._best_time = state.best_time
-                self.best_lap_ghost = copy.deepcopy(ghost)
+                self.best_lap_ghost = {"metadata": dict(meta),
+                                       "telemetry": telemetry}
                 self.ghosts_revision += 1
 
         return record
@@ -947,7 +1116,6 @@ class SessionManager:
             # É o mesmo caminho da troca de sessão dentro do fim de semana.
             self.start_new_session(getattr(state, "session_type", "") or "")
 
-        folder_path = os.path.join(self.data_dir, track, car)
         self._import_legacy_best_lap(track, car, state)
 
         loaded = False
@@ -976,21 +1144,13 @@ class SessionManager:
         # --- Volta ideal: sintética (melhores setores costurados) ---
         # Não é uma volta que alguém deu, então não entra no catálogo: continua
         # no arquivo próprio dela.
-        ideal_data = _read_ideal_ghost(folder_path)
-        if ideal_data is not None and "telemetry" in ideal_data:
-            self.ideal_lap_ghost = ideal_data
-            meta = self.ideal_lap_ghost.get("metadata", {})
-            if not meta.get("lap_time_str") and "sector_times_ms" in meta:
-                st = meta["sector_times_ms"]
-                tot = sum(st)
-                if tot > 0:
-                    m = int(tot // 60000)
-                    s = int((tot % 60000) // 1000)
-                    ms = int(tot % 1000)
-                    meta["lap_time_str"] = f"{m}:{s:02d}.{ms:03d}"
+        ideal = self._ideal_for(track, car)
+        if ideal["telemetry"].get("times"):
+            meta = ideal["metadata"]
+            meta["lap_time_str"] = _ideal_time_str(
+                list(meta.get("sector_times_ms") or [0, 0, 0]),
+                getattr(state, "sector_count", 3))
             loaded = True
-        else:
-            self.ideal_lap_ghost = self._empty_ghost()
 
         self.ghosts_revision += 1
         n = len(self.library.records(track, car))
@@ -1011,7 +1171,8 @@ class SessionManager:
         Roda uma vez: depois de importado, o arquivo antigo vira
         `best_lap_ghost.json.imported` e sai do caminho.
         """
-        legacy_path = os.path.join(self.data_dir, track, car, "best_lap_ghost.json")
+        legacy_path = os.path.join(self.library.folder_for(track, car),
+                                   "best_lap_ghost.json")
         if not os.path.exists(legacy_path):
             return
         data = _read_json_safe(legacy_path)
@@ -1061,8 +1222,7 @@ class SessionManager:
         cr = car or self.current_car
         if not trk or not cr:
             return None
-        from core.corner_bests import CornerBestStore
-        store = CornerBestStore(self.library)
-        return store.get_summary(trk, cr, signature=signature,
-                                 corners=corners, track_length=track_length)
+        return self.corner_store.get_summary(
+            trk, cr, signature=signature,
+            corners=corners, track_length=track_length)
 

@@ -90,8 +90,17 @@ def test_library_persistence_and_all_records():
 
 def test_tree_hierarchy_and_filtering():
     print("\n=== TESTE 3: HIERARQUIA DA ARVORE E FILTROS DE BUSCA ===")
+    # Nunca o telemetry_data/ real: as voltas do piloto entrariam na árvore
+    data_dir = tempfile.mkdtemp(prefix="ac_org_tree_")
+    try:
+        _check_tree(data_dir)
+    finally:
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+
+def _check_tree(data_dir):
     app = QApplication.instance() or QApplication([])
-    lib = LapLibrary(retention=RetentionPolicy(enabled=False))
+    lib = LapLibrary(data_dir=data_dir, retention=RetentionPolicy(enabled=False))
     win = TelemetryStudioWindow(lib)
 
     # 1. Carrega sessão de demonstração

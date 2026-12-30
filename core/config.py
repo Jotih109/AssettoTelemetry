@@ -19,6 +19,7 @@ Regras de projeto:
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from typing import Any, Dict
@@ -43,7 +44,7 @@ DEFAULTS: Dict[str, Any] = {
     # --- Voz ---
     # `voice_name` é um pedaço do nome da voz do Windows ("Daniel", "Maria").
     # Vazio = o app escolhe a melhor que achar, preferindo uma voz masculina
-    # em português. As vozes instaladas são listadas no console ao iniciar,
+    # em português. As vozes instaladas estão no seletor do ajustar_voz.pyw,
     # porque elas variam de máquina para máquina.
     "voice_name": "",
     # -10 (lento) a +10 (rápido). Ver core.voice.DEFAULT_RATE.
@@ -99,6 +100,12 @@ DEFAULTS: Dict[str, Any] = {
 
 #: Valores aceitos em `reference_kind` — qualquer outra coisa cai em "auto".
 REFERENCE_KINDS = ("auto", "none", "pb", "session", "ideal", "lap")
+
+#: Menor valor aceito em cada preferência numérica. Abaixo disso não é uma
+#: preferência ruim, é uma divisão por zero esperando para acontecer.
+MINIMUMS: Dict[str, Any] = {
+    "graph_redraw_every_n_frames": 1,
+}
 
 #: Valores aceitos em `engineer_mode`.
 ENGINEER_MODES = ("lap", "live", "manual")
@@ -165,19 +172,34 @@ class AppConfig:
         Um `config.json` editado à mão pode trazer texto onde devia haver
         número. Em vez de estourar num `int()` no meio de um quadro de
         telemetria, o valor incoerente é descartado aqui.
+
+        Dicionário e lista saem como CÓPIA: devolver o objeto vivo deixava quem
+        mexesse na mesa de som alterar os padrões do app inteiro — e o `set()`
+        seguinte comparava o valor com ele mesmo e não gravava nada.
         """
-        fallback = DEFAULTS.get(key, default)
+        fallback = copy.deepcopy(DEFAULTS.get(key, default))
         if key not in self._data:
             return fallback
-        value = self._data[key]
-        if fallback is not None and not isinstance(value, type(fallback)):
-            # bool é subclasse de int: 1/0 num campo booleano é aceitável
-            if isinstance(fallback, bool) and isinstance(value, int):
-                return bool(value)
-            if isinstance(fallback, (int, float)) and isinstance(value, (int, float)):
-                return type(fallback)(value)
+        value = copy.deepcopy(self._data[key])
+        coerente = fallback is None or isinstance(value, type(fallback))
+        # bool é subclasse de int: `true` onde se espera um número não é 1
+        if isinstance(value, bool) and not isinstance(fallback, bool) and fallback is not None:
+            coerente = False
+        elif not coerente and isinstance(fallback, (int, float)) \
+                and isinstance(value, (int, float)):
+            try:
+                value = type(fallback)(value)
+                coerente = True
+            except (ValueError, OverflowError):     # NaN e infinito
+                pass
+        if not coerente:
             print(f"[Config] '{key}' com tipo inesperado "
                   f"({type(value).__name__}): usando o padrão.")
+            return fallback
+        minimo = MINIMUMS.get(key)
+        if minimo is not None and value < minimo:
+            print(f"[Config] '{key}'={value} abaixo do mínimo ({minimo}): "
+                  "usando o padrão.")
             return fallback
         return value
 
@@ -185,7 +207,7 @@ class AppConfig:
         """Guarda a preferência. Devolve True se algo mudou (e foi gravado)."""
         if self._data.get(key, DEFAULTS.get(key)) == value and key in self._data:
             return False
-        self._data[key] = value
+        self._data[key] = copy.deepcopy(value)
         if save:
             self.save()
         return True

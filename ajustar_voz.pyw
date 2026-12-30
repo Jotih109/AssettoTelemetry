@@ -23,15 +23,23 @@ Nada aqui depende do jogo aberto.
 
 import os
 import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from core.logging_setup import log_hint, start_app_logging
+
+if __name__ == "__main__":
+    # Antes dos imports pesados: ver ApexView.pyw
+    start_app_logging("ajustar_voz")
 
 from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (QApplication, QComboBox, QFrame, QGridLayout,
                              QHBoxLayout, QLabel, QLineEdit, QListWidget,
                              QListWidgetItem, QMainWindow, QPushButton,
                              QScrollArea, QSlider, QTabWidget, QVBoxLayout,
                              QWidget)
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import ui.theme as T
 from core.config import get_config
@@ -79,6 +87,15 @@ FRASE_LONGA_S = 6.0
 #: Texto do seletor quando o app escolhe a voz sozinho.
 VOZ_AUTOMATICA = "(escolha automática — melhor voz em português)"
 
+#: Quanto esperar o sintetizador responder antes de desistir (s). Normalmente
+#: são 200 ms; a primeira vez depois de ligar o Windows, ou o modelo neural
+#: num disco lento, leva segundos.
+ESPERA_MOTOR_S = 15.0
+
+#: Respiro entre duas frases da comparação (ms). Encavaladas, não dá para
+#: comparar duas leituras da mesma frase.
+RESPIRO_MS = 500
+
 
 def _titulo(texto: str) -> QLabel:
     rotulo = QLabel(texto.upper())
@@ -116,7 +133,7 @@ class AjusteVoz(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Ajuste da voz do engenheiro")
-        self.resize(760, 620)
+        self.resize(760, 720)
         self.setStyleSheet(T.app_qss())
 
         self.config = get_config()
@@ -124,9 +141,20 @@ class AjusteVoz(QMainWindow):
         self._faders = {}             # id do canal -> slider
         self._engine = None
         self._chave = None            # (voz, ritmo, tom, volume) do motor atual
+        self._motor_desde = 0.0       # quando o motor atual foi criado
         self._inicio = None           # início da frase em curso
+        self._pendente = None         # (texto, volume) esperando o motor subir
         self._rotulo_atual = ""
         self._fila = []               # comparação: [(ritmo, frase), ...]
+        self._vozes_prontas = False
+        self._fechando = False
+
+        # Filhos da janela, e não `QTimer.singleShot`: um disparo que caísse
+        # depois de fechar criava um motor novo, com a thread dele, para uma
+        # janela que não existe mais.
+        self._respiro = QTimer(self)
+        self._respiro.setSingleShot(True)
+        self._respiro.timeout.connect(self._bombear)
 
         self._montar_ui()
         self._carregar_vozes()
@@ -206,17 +234,17 @@ class AjusteVoz(QMainWindow):
         self.sl_tom = self._slider(
             grade, 1, "Tom", -10, 10, int(self.config.get("voice_pitch")),
             "-10 grave   ·   +10 agudo")
-        # O aviso vive embaixo do slider e acende sozinho: o preço do tom
+        # O aviso vive embaixo do slider do TOM e acende sozinho: o preço do tom
         # deslocado é artefato de reamostragem, e quem move o fader precisa
         # saber disso NA HORA, não depois de estranhar a voz por uma semana.
         self.lb_aviso_tom = QLabel("")
         self.lb_aviso_tom.setFont(T.f_label(8))
         self.lb_aviso_tom.setWordWrap(True)
-        grade.addWidget(self.lb_aviso_tom, 3, 1, 1, 3)
+        grade.addWidget(self.lb_aviso_tom, 2, 1, 1, 3)
         self.sl_tom.valueChanged.connect(self._avaliar_tom)
         self._avaliar_tom(self.sl_tom.value())
         self.sl_vol = self._slider(
-            grade, 2, "Volume", 0, 100, int(self.config.get("voice_volume")),
+            grade, 3, "Volume", 0, 100, int(self.config.get("voice_volume")),
             "")
         raiz.addLayout(grade)
 
@@ -482,30 +510,52 @@ class AjusteVoz(QMainWindow):
             return
         self.lb_aviso_tom.setStyleSheet(f"color: {T.WARN};")
         self.lb_aviso_tom.setText(
-            f"Tom {valor:+d}: o Windows reamostra a fala para deslocar o tom, "
-            f"e isso deixa a voz com jeito eletrônico. Se incomodar, use "
-            f"“Comparar tons” — e prefira uma voz naturalmente mais grave a "
-            f"puxar esta para baixo.")
+            f"Tom {valor:+d}: deslocado assim, a voz pode soar eletrônica. "
+            f"Confira em “Comparar tons”.")
+        self.lb_aviso_tom.setToolTip(
+            "O Windows reamostra a fala pronta para deslocar o tom. Para um "
+            "timbre mais grave, prefira uma voz naturalmente grave a puxar "
+            "esta para baixo.")
 
     def _carregar_vozes(self):
-        """Enumera as vozes da máquina montando um motor uma vez."""
-        engine = self._motor(rate=DEFAULT_RATE, pitch=DEFAULT_PITCH, voz="")
+        """
+        Começa a enumerar as vozes da máquina, montando um motor uma vez.
+
+        A lista chega em `_vozes_carregadas`, chamado pelo `_tick`: esperar por
+        ela aqui deixava a janela sem abrir por até 15 s.
+        """
+        self.combo_voz.setEnabled(False)
+        self.combo_voz.setPlaceholderText("procurando as vozes desta máquina…")
+        self.lb_estado.setText("procurando as vozes desta máquina…")
+        self._motor(rate=DEFAULT_RATE, pitch=DEFAULT_PITCH, voz="")
+
+    def _vozes_carregadas(self, engine):
+        self._vozes_prontas = True
+        self.combo_voz.setEnabled(True)
+        self.lb_estado.setText("pronto")
         self.combo_voz.blockSignals(True)
         self.combo_voz.addItem(VOZ_AUTOMATICA)
         for descricao in engine.installed_voices:
             self.combo_voz.addItem(descricao)
+        # Com placeholder o Qt não marca o primeiro item sozinho
+        self.combo_voz.setCurrentIndex(0)
         escolhida = str(self.config.get("voice_name") or "")
         if escolhida:
             for i in range(self.combo_voz.count()):
                 if escolhida.lower() in self.combo_voz.itemText(i).lower():
                     self.combo_voz.setCurrentIndex(i)
                     break
+            else:
+                # Desinstalada, ou o Windows não respondeu a tempo: continua
+                # escolhida, para o SALVAR não a trocar pela automática.
+                self.combo_voz.addItem(escolhida)
+                self.combo_voz.setCurrentIndex(self.combo_voz.count() - 1)
         self.combo_voz.blockSignals(False)
 
         if not engine.available:
-            self._registrar("Nenhum sintetizador disponível nesta máquina. "
-                            "O painel de texto do engenheiro funciona igual.",
-                            T.BAD)
+            self._registrar("Nenhum sintetizador disponível nesta máquina "
+                            f"(detalhes em {log_hint()}). O painel de texto do "
+                            "engenheiro funciona igual.", T.BAD)
             self.lb_backend.setText("Sem sintetizador.")
         else:
             self._registrar(f"Voz em uso: {engine.voice_name}", T.TXT_DIM)
@@ -538,6 +588,10 @@ class AjusteVoz(QMainWindow):
     # -- motor de voz -------------------------------------------------------
 
     def _voz_escolhida(self) -> str:
+        if not self._vozes_prontas:
+            # Lista ainda vazia não é "automática": salvar agora apagaria a
+            # voz escolhida da outra vez.
+            return str(self.config.get("voice_name") or "")
         texto = self.combo_voz.currentText()
         return "" if texto == VOZ_AUTOMATICA else texto
 
@@ -548,6 +602,9 @@ class AjusteVoz(QMainWindow):
         Recriar a cada frase custaria uns 200 ms de inicialização do COM sem
         necessidade; recriar SÓ quando o ajuste muda mantém a janela responsiva
         e ainda garante que o que se ouve é o que está nos sliders.
+
+        Devolve sem esperar o motor subir: quem precisa dele pronto passa pelo
+        `_tick`, que pergunta de 100 em 100 ms com a janela viva.
         """
         rate = self.sl_ritmo.value() if rate is None else rate
         pitch = self.sl_tom.value() if pitch is None else pitch
@@ -559,13 +616,15 @@ class AjusteVoz(QMainWindow):
         if self._engine is not None:
             self._engine.stop()
         self._engine = VoiceEngine(enabled=True, rate=rate, pitch=pitch,
-                                   volume=volume, preferred_voice=voz)
-        self._engine.wait_ready(15.0)
+                                   volume=volume, preferred_voice=voz,
+                                   backend=str(self.config.get("voice_backend") or "auto"),
+                                   prefer_male=bool(self.config.get("voice_prefer_male")))
         self._chave = chave
+        self._motor_desde = time.monotonic()
         return self._engine
 
     def _ajuste_mudou(self):
-        """Ajuste novo: o motor atual não serve mais."""
+        """Ajuste novo: o próximo `_motor` monta outro."""
         self.lb_estado.setText(
             f"ritmo {self.sl_ritmo.value():+d} · tom {self.sl_tom.value():+d} "
             f"· volume {self.sl_vol.value()}")
@@ -600,23 +659,45 @@ class AjusteVoz(QMainWindow):
         self._bombear()
 
     def _bombear(self):
-        """Fala o próximo da fila, se não houver nada em curso."""
-        import time
-        if self._inicio is not None or not self._fila:
+        """Prepara o próximo da fila, se não houver nada em curso."""
+        if (self._fechando or not self._vozes_prontas or self._inicio is not None
+                or self._pendente is not None or not self._fila):
             return
         rate, texto, volume, pitch = self._fila.pop(0)
-        engine = self._motor(rate=rate, pitch=pitch)
-        if not engine.available:
-            self._fila.clear()
-            self._registrar("Sem sintetizador — nada a ouvir.", T.BAD)
-            return
+        self._motor(rate=rate, pitch=pitch)
         ritmo = self.sl_ritmo.value() if rate is None else rate
         tom = self.sl_tom.value() if pitch is None else pitch
         nivel = "" if volume is None else f" · vol {volume}"
         self._rotulo_atual = f"ritmo {ritmo:+d} · tom {tom:+d}{nivel} · {texto}"
+        self._pendente = (texto, volume)
+        self.lb_estado.setText("preparando a voz…")
+        self._tick()
+
+    def _falar_pendente(self, engine):
+        texto, volume = self._pendente
+        self._pendente = None
+        if not engine.available:
+            self._fila.clear()
+            self._registrar("Sem sintetizador — nada a ouvir.", T.BAD)
+            self.lb_estado.setText("pronto")
+            return
+        # O relógio começa com o motor de pé: a preparação não é da frase
         self._inicio = time.monotonic()
         self.lb_estado.setText("falando…")
         engine.say(texto, priority=PRIORITY_NORMAL, ttl=600.0, volume=volume)
+
+    def _motor_nao_subiu(self):
+        """O sintetizador não respondeu a tempo: solta quem esperava por ele."""
+        self._registrar(
+            f"O sintetizador não respondeu em {ESPERA_MOTOR_S:.0f} s "
+            f"(detalhes em {log_hint()}).", T.BAD)
+        self._fila.clear()
+        self._pendente = None
+        self.lb_estado.setText("pronto")
+        if not self._vozes_prontas:
+            self._vozes_carregadas(self._engine)
+        # O próximo clique tenta de novo, com um motor novo
+        self._chave = None
 
     def _comparar_ritmos(self):
         """Mesma frase, três ritmos, um atrás do outro."""
@@ -645,16 +726,25 @@ class AjusteVoz(QMainWindow):
 
     def _tick(self):
         """
-        Vigia o fim da fala, para cronometrar sem travar a janela.
+        Vigia o motor: subiu? terminou de falar?
 
-        `is_idle()` não bloqueia — quem espera aqui é o timer do Qt, e a
-        interface continua desenhando entre uma checagem e outra.
+        Nenhuma das duas perguntas bloqueia — quem espera aqui é o timer do Qt,
+        e a interface continua desenhando entre uma checagem e outra.
         """
-        if self._inicio is None or self._engine is None:
+        if self._engine is None or self._fechando:
             return
-        if not self._engine.is_idle():
+        if self._pendente is not None or not self._vozes_prontas:
+            if self._engine.wait_ready(0):
+                if not self._vozes_prontas:
+                    self._vozes_carregadas(self._engine)
+                    self._bombear()         # o que foi pedido enquanto isso
+                else:
+                    self._falar_pendente(self._engine)
+            elif time.monotonic() - self._motor_desde > ESPERA_MOTOR_S:
+                self._motor_nao_subiu()
             return
-        import time
+        if self._inicio is None or not self._engine.is_idle():
+            return
         duracao = time.monotonic() - self._inicio
         self._inicio = None
         longa = duracao > FRASE_LONGA_S
@@ -663,16 +753,13 @@ class AjusteVoz(QMainWindow):
                         T.WARN if longa else T.TXT_VALUE)
         self.lb_estado.setText("pronto")
         if self._fila:
-            # Meio segundo de respiro entre uma frase e a outra: encavaladas,
-            # não dá para comparar duas leituras da mesma frase.
-            QTimer.singleShot(500, self._bombear)
+            self._respiro.start(RESPIRO_MS)
 
     # -- resultado ----------------------------------------------------------
 
     def _registrar(self, texto: str, cor: str = None):
         item = QListWidgetItem(texto)
         if cor:
-            from PyQt5.QtGui import QColor
             item.setForeground(QColor(cor))
         self.log.insertItem(0, item)
         while self.log.count() > 60:
@@ -717,7 +804,10 @@ class AjusteVoz(QMainWindow):
     # -- ciclo de vida ------------------------------------------------------
 
     def closeEvent(self, event):
+        self._fechando = True
         self._timer.stop()
+        self._respiro.stop()
+        self._fila.clear()
         if self._engine is not None:
             self._engine.stop()
         super().closeEvent(event)

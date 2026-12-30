@@ -16,11 +16,13 @@ from PyQt5.QtWidgets import (
     QProgressBar, QTableWidget, QTableWidgetItem, QHeaderView, QWidget, QComboBox, QSizePolicy,
     QSpacerItem, QPushButton, QListWidget, QListWidgetItem
 )
-from PyQt5.QtCore import Qt, QPointF
-from PyQt5.QtGui import QFont, QColor, QPainter, QPen, QPolygonF
-import math
+from PyQt5.QtCore import Qt, QPointF, QSize
+from PyQt5.QtGui import QBrush, QFont, QColor, QPainter, QPen, QPixmap, QPolygonF
+import numpy as np
 import pyqtgraph as pg
 
+from core.models import format_gear
+from core.session_manager import parse_lap_time_ms
 from ui import theme as T
 
 # --- Pure Functions for Semantic Colors ---
@@ -40,16 +42,23 @@ def get_delta_color_text(delta_val: float) -> str:
     return T.TXT_DIM
 
 def get_sector_color(sector_time_str: str, personal_best_str: str, session_record_str: str) -> str:
-    """Retorna roxo (recorde), verde (melhor pessoal) ou vermelho (lento)."""
-    if sector_time_str == "--:--" or not sector_time_str:
+    """
+    Retorna roxo (recorde), verde (melhor pessoal) ou vermelho (lento).
+
+    Compara em milissegundos: como texto, "1:01.000" vem ANTES de "59.999", e o
+    setor mais lento aparecia como recorde.
+    """
+    tempo = parse_lap_time_ms(sector_time_str)
+    if tempo <= 0:
         return T.TXT_DIM
 
-    if session_record_str and sector_time_str <= session_record_str:
+    recorde = parse_lap_time_ms(session_record_str)
+    pessoal = parse_lap_time_ms(personal_best_str)
+    if 0 < tempo <= recorde:
         return T.PURPLE
-    elif personal_best_str and sector_time_str <= personal_best_str:
-        return T.OK
-
-    return T.BAD
+    if pessoal <= 0 and recorde <= 0:
+        return T.TXT_DIM        # sem nada a comparar, não é bom nem ruim
+    return T.OK if tempo <= pessoal else T.BAD
 
 # --- Base UI Components ---
 
@@ -96,7 +105,7 @@ class GearCard(QFrame):
     def update_gear(self, gear: int, rpm: float = 0.0, max_rpm: float = 8500.0):
         self._current_rpm = rpm
         self._max_rpm = max_rpm
-        gear_str = "R" if gear == 0 else ("N" if gear == 1 else str(gear - 1))
+        gear_str = format_gear(gear, ordinal=False)
         self.lbl_gear.setText(gear_str)
 
         at_redline = max_rpm > 0 and rpm >= max_rpm * 0.97
@@ -106,8 +115,8 @@ class GearCard(QFrame):
             fg, border = T.OK, T.BORDER_SOFT
         else:
             fg, border = T.TXT_VALUE, T.BORDER_SOFT
-        self.setStyleSheet(T.inset_qss(border=border))
-        self.lbl_gear.setStyleSheet(f"color: {fg}; background: transparent; border: none;")
+        T.set_style(self, T.inset_qss(border=border))
+        T.set_style(self.lbl_gear, f"color: {fg}; background: transparent; border: none;")
 
 
 class SpeedCard(QFrame):
@@ -249,7 +258,7 @@ class RpmCard(QFrame):
         layout.addWidget(self.progress)
 
     def _set_bar_color(self, color: str):
-        self.progress.setStyleSheet(
+        T.set_style(self.progress,
             f"QProgressBar {{ background-color: {T.BG_INSET};"
             f"border: 1px solid {T.BORDER_SOFT}; border-radius: 0px; }}"
             f"QProgressBar::chunk {{ background-color: {color}; }}"
@@ -281,7 +290,7 @@ class RpmCard(QFrame):
             color = T.CH_RPM
         self._set_bar_color(color)
         val_color = T.BAD if ratio >= 0.97 else T.TXT_VALUE
-        self.lbl_rpm.setStyleSheet(
+        T.set_style(self.lbl_rpm,
             f"color: {val_color}; background: transparent; border: none;")
 
 
@@ -322,14 +331,14 @@ class CarDataCard(BaseCard):
         self.lbl_fuel_avg = self.lbl_avg_v
 
     def _set_fuel_bar(self, color):
-        self.bar_fuel.setStyleSheet(
+        T.set_style(self.bar_fuel,
             f"QProgressBar {{ background-color: {T.BG_INSET};"
             f"border: 1px solid {T.BORDER_SOFT}; border-radius: 0px; }}"
             f"QProgressBar::chunk {{ background-color: {color}; }}"
         )
 
     def _set_energy_bar(self, color):
-        self.bar_energy.setStyleSheet(
+        T.set_style(self.bar_energy,
             f"QProgressBar {{ background-color: {T.BG_INSET};"
             f"border: 1px solid {T.BORDER_SOFT}; border-radius: 0px; }}"
             f"QProgressBar::chunk {{ background-color: {color}; }}"
@@ -348,7 +357,7 @@ class CarDataCard(BaseCard):
             color = T.BAD if pct < 0.10 else (T.WARN if pct < 0.25 else T.OK)
             self.bar_fuel.setValue(int(pct * 100))
             self._set_fuel_bar(color)
-            self.lbl_fuel_v.setStyleSheet(
+            T.set_style(self.lbl_fuel_v,
                 f"color: {color}; background: transparent; border: none;")
             self.row_fuel.lbl_name.setText(f"Combustível {fuel_capacity:.0f}L")
 
@@ -361,7 +370,7 @@ class CarDataCard(BaseCard):
             e_color = T.BAD if e_pct < 15.0 else (T.WARN if e_pct < 30.0 else "#00e5ff")
             self.bar_energy.setValue(int(e_pct))
             self._set_energy_bar(e_color)
-            self.lbl_energy_v.setStyleSheet(
+            T.set_style(self.lbl_energy_v,
                 f"color: {e_color}; background: transparent; border: none;")
         else:
             self.row_energy.setVisible(False)
@@ -460,19 +469,19 @@ class TireCard(BaseCard):
                     t_inner: float = None, t_middle: float = None, t_outer: float = None):
         color = T.temp_color(temp)
         frame.lbl_val.setText(f"{temp:.0f}")
-        frame.lbl_val.setStyleSheet(f"color: {color}; background: transparent; border: none;")
+        T.set_style(frame.lbl_val, f"color: {color}; background: transparent; border: none;")
         frame.lbl_psi.setText(f"{pressure:.1f} psi")
 
         # Barra: 60 °C a 120 °C mapeados em 0-100 %
         frame.bar.setValue(int(max(0.0, min(1.0, (temp - 60.0) / 60.0)) * 100))
-        frame.bar.setStyleSheet(
+        T.set_style(frame.bar,
             f"QProgressBar {{ background-color: {T.BG_APP}; border: none; }}"
             f"QProgressBar::chunk {{ background-color: {color}; }}"
         )
 
         frame.lbl_wear.setText(f"{wear:.0f}%")
         wear_color = T.BAD if wear < 40 else (T.WARN if wear < 70 else T.TXT_LABEL)
-        frame.lbl_wear.setStyleSheet(
+        T.set_style(frame.lbl_wear,
             f"color: {wear_color}; background: transparent; border: none;")
 
         # I/M/E: diferença interna-externa acima de ~8 °C indica câmber fora do ponto
@@ -481,7 +490,7 @@ class TireCard(BaseCard):
             frame.lbl_imo.setText(f"I{t_inner:.0f} M{mid:.0f} E{t_outer:.0f}")
             spread = abs(t_inner - t_outer)
             imo_color = T.WARN if spread > 8 else T.TXT_UNIT
-            frame.lbl_imo.setStyleSheet(
+            T.set_style(frame.lbl_imo,
                 f"color: {imo_color}; background: transparent; border: none;")
 
 
@@ -503,9 +512,11 @@ class AssistLED(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.pill = QLabel()
-        self.pill.setFont(QFont(T.FONT_MONO, 11, QFont.Bold))
+        self.pill.setFont(QFont(T.FONT_MONO, 9, QFont.Bold))
         self.pill.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.pill.setFixedHeight(34)
+        # As três fileiras dividem o rodapé de 180 px com as barras e o FFB.
+        # Com 34 px não cabiam: o card as sobrepunha e cortava as letras ao meio.
+        self.pill.setFixedHeight(22)
         self.set_state(is_equipped=True, is_active=False)
         # O mínimo sai do próprio texto: com 60 px fixos, os rótulos longos
         # apareciam cortados ("I AB", "I KER") quando o rodapé apertava.
@@ -518,17 +529,17 @@ class AssistLED(QWidget):
         self.pill.setText(f" {val_str}  {self._label}")
         if is_active:
             bg = color or self.COLORS.get(self._label, T.OK)
-            self.pill.setStyleSheet(
+            T.set_style(self.pill,
                 f"color: #0d0f11; background-color: {bg};"
                 f"border: 1px solid {bg}; border-radius: 0px; padding-left: 6px;"
             )
         elif is_equipped:
-            self.pill.setStyleSheet(
+            T.set_style(self.pill,
                 f"color: {T.TXT_VALUE}; background-color: {T.BG_INSET};"
                 f"border: 1px solid {T.BORDER_SOFT}; border-radius: 0px; padding-left: 6px;"
             )
         else:
-            self.pill.setStyleSheet(
+            T.set_style(self.pill,
                 f"color: {T.TXT_DIM}; background-color: {T.BG_INSET};"
                 f"border: 1px solid {T.BORDER_SOFT}; border-radius: 0px; padding-left: 6px;"
             )
@@ -621,7 +632,7 @@ class AssistsCard(BaseCard):
         else:
             color = T.WARN if ffb_pct > 80 else T.TXT_VALUE
             self.row_ffb.lbl_name.setText("FFB")
-        self.lbl_ffb_v.setStyleSheet(f"color: {color}; background: transparent; border: none;")
+        T.set_style(self.lbl_ffb_v, f"color: {color}; background: transparent; border: none;")
 
         tc_lvl = getattr(state, 'tc_level', 0)
         tc_cut = getattr(state, 'tc_cut_level', 0)
@@ -630,10 +641,10 @@ class AssistsCard(BaseCard):
         if tc_lvl > 0 or abs_lvl > 0:
             cut_str = f"/{tc_cut}" if tc_cut > 0 else ""
             self.lbl_dial_v.setText(f"TC{tc_lvl}{cut_str} A{abs_lvl} M{eng_map}")
-            self.lbl_dial_v.setStyleSheet(f"color: {T.CH_SPEED}; background: transparent; border: none;")
+            T.set_style(self.lbl_dial_v, f"color: {T.CH_SPEED}; background: transparent; border: none;")
         else:
             self.lbl_dial_v.setText("--")
-            self.lbl_dial_v.setStyleSheet(f"color: {T.TXT_VALUE}; background: transparent; border: none;")
+            T.set_style(self.lbl_dial_v, f"color: {T.TXT_VALUE}; background: transparent; border: none;")
 
 
 class GhostSelectorCard(QWidget):
@@ -711,7 +722,7 @@ class GhostSelectorCard(QWidget):
         layout.setSpacing(6)
 
         lbl_title = QLabel("REFERÊNCIA")
-        lbl_title.setFont(T.f_title(10))
+        lbl_title.setFont(T.f_title(8))
         lbl_title.setStyleSheet(f"color: {T.TXT_TITLE}; background: transparent;")
 
         self.combo = QComboBox()
@@ -727,7 +738,7 @@ class GhostSelectorCard(QWidget):
                 border-radius: 0px;
                 padding: 4px 10px;
                 font-family: "{T.FONT_UI}";
-                font-size: 14px;
+                font-size: 12px;
             }}
             QComboBox:hover {{ border: 1px solid #3d454c; }}
             QComboBox::drop-down {{ border: none; width: 16px; }}
@@ -737,7 +748,7 @@ class GhostSelectorCard(QWidget):
                 border: 1px solid {T.BORDER};
                 selection-background-color: {T.BG_HEADER};
                 font-family: "{T.FONT_UI}";
-                font-size: 14px;
+                font-size: 12px;
                 outline: none;
             }}
             QComboBox QAbstractItemView::separator {{
@@ -877,7 +888,7 @@ class LapSelectorCard(QWidget):
         layout.setSpacing(4)
 
         lbl_title = QLabel("VOLTA")
-        lbl_title.setFont(T.f_title(10))
+        lbl_title.setFont(T.f_title(8))
         lbl_title.setStyleSheet(f"color: {T.TXT_TITLE}; background: transparent;")
 
         btn_style = f"""
@@ -913,7 +924,7 @@ class LapSelectorCard(QWidget):
                 border-radius: 0px;
                 padding: 4px 10px;
                 font-family: "{T.FONT_UI}";
-                font-size: 14px;
+                font-size: 12px;
             }}
             QComboBox:hover {{ border: 1px solid #3d454c; }}
             QComboBox::drop-down {{ border: none; width: 16px; }}
@@ -923,7 +934,7 @@ class LapSelectorCard(QWidget):
                 border: 1px solid {T.BORDER};
                 selection-background-color: {T.BG_HEADER};
                 font-family: "{T.FONT_UI}";
-                font-size: 14px;
+                font-size: 12px;
                 outline: none;
             }}
         """)
@@ -977,14 +988,15 @@ class TopMetricCard(BaseCard):
             f"color: {T.TXT_VALUE}; background: transparent; border: none;")
         self.body.addWidget(self.lbl_val)
 
-    def set_value(self, val_str: str, delta_val: float = 0.0):
+    def set_value(self, val_str: str, delta_val: float = 0.0, color: str = None):
+        """`color` força a cor do valor (o cinza de "sem referência")."""
         self.lbl_val.setText(val_str)
         if self.is_delta:
             bg = get_delta_color_bg(delta_val)
-            fg = get_delta_color_text(delta_val)
-            self.setStyleSheet(T.panel_qss(bg=bg))
-            self.lbl_val.setStyleSheet(f"color: {fg}; background: transparent; border: none;")
-            self.lbl_title.setStyleSheet(
+            fg = color or get_delta_color_text(delta_val)
+            T.set_style(self, T.panel_qss(bg=bg))
+            T.set_style(self.lbl_val, f"color: {fg}; background: transparent; border: none;")
+            T.set_style(self.lbl_title,
                 f"color: {fg}; background-color: {T.BG_HEADER};"
                 f"border: none; border-bottom: 1px solid {T.BORDER}; padding: 3px 7px;"
             )
@@ -1026,7 +1038,7 @@ class SectorCardInner(QFrame):
 
     def set_values(self, current_time, ref_time, color=None, delta_str=""):
         self.lbl_time.setText(current_time)
-        self.lbl_time.setStyleSheet(
+        T.set_style(self.lbl_time,
             f"color: {color or T.TXT_VALUE}; background: transparent;")
         if ref_time:
             self.lbl_ref.setText(f"Ref {ref_time}")
@@ -1037,7 +1049,7 @@ class SectorCardInner(QFrame):
         if delta_str:
             self.lbl_delta.setText(delta_str)
             d_color = T.OK if delta_str.startswith("-") else T.BAD
-            self.lbl_delta.setStyleSheet(f"color: {d_color}; background: transparent;")
+            T.set_style(self.lbl_delta, f"color: {d_color}; background: transparent;")
         else:
             self.lbl_delta.setText("")
 
@@ -1099,7 +1111,7 @@ class WeatherCard(BaseCard):
         self.lbl_track = (self.row_trk.lbl_name, self.lbl_trk_v)
 
     def _set_grip_bar(self, color):
-        self.bar_grip.setStyleSheet(
+        T.set_style(self.bar_grip,
             f"QProgressBar {{ background-color: {T.BG_INSET};"
             f"border: 1px solid {T.BORDER_SOFT}; border-radius: 0px; }}"
             f"QProgressBar::chunk {{ background-color: {color}; }}"
@@ -1121,26 +1133,26 @@ class WeatherCard(BaseCard):
             grip_color = T.WARN
         else:
             grip_color = T.OK
-        self.lbl_grip_v.setStyleSheet(
+        T.set_style(self.lbl_grip_v,
             f"color: {grip_color}; background: transparent; border: none;")
         self.bar_grip.setValue(int(grip_pct))
         self._set_grip_bar(grip_color)
 
         if rain and rain != "No Rain":
             self.lbl_rain_v.setText(rain)
-            self.lbl_rain_v.setStyleSheet(f"color: {T.CH_SPEED}; background: transparent; border: none;")
+            T.set_style(self.lbl_rain_v, f"color: {T.CH_SPEED}; background: transparent; border: none;")
         elif grip_status and grip_status != "Optimum":
             self.lbl_rain_v.setText(grip_status)
-            self.lbl_rain_v.setStyleSheet(f"color: {T.WARN}; background: transparent; border: none;")
+            T.set_style(self.lbl_rain_v, f"color: {T.WARN}; background: transparent; border: none;")
         else:
             self.lbl_rain_v.setText("Seco")
-            self.lbl_rain_v.setStyleSheet(f"color: {T.TXT_VALUE}; background: transparent; border: none;")
+            T.set_style(self.lbl_rain_v, f"color: {T.TXT_VALUE}; background: transparent; border: none;")
 
         # windSpeed vem em m/s no AC/ACC
         wind_kmh = wind_speed * 3.6
         self.lbl_wind_v.setText(f"{wind_kmh:.0f} {self._wind_arrow(wind_dir)}")
         wind_color = T.CH_SPEED if wind_kmh > 5 else T.TXT_VALUE
-        self.lbl_wind_v.setStyleSheet(
+        T.set_style(self.lbl_wind_v,
             f"color: {wind_color}; background: transparent; border: none;")
 
     @staticmethod
@@ -1153,39 +1165,46 @@ class WeatherCard(BaseCard):
 
 class SteeringWheelWidget(QWidget):
     """Visualizador gráfico do volante."""
+    #: Giro menor que isto não muda um pixel no tamanho em que ele é desenhado
+    MIN_STEP_DEG = 0.25
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(60, 60)
         self._angle = 0.0
+        self._color = QColor(T.CH_STEER)
+        self._pen_circle = QPen(self._color, 4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
 
     def set_angle(self, angle: float):
+        if abs(angle - self._angle) < self.MIN_STEP_DEG:
+            return
         self._angle = angle
         self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        side = min(self.width(), self.height())
+        self._pen_circle.setWidth(max(4, int(side * 0.05)))
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        
+
         w = self.width()
         h = self.height()
         side = min(w, h)
         painter.translate(w / 2, h / 2)
-        
-        color = QColor(T.CH_STEER)
-        
-        pen_circle = QPen(color, max(4, int(side * 0.05)), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        pen_spoke = QPen(color, max(5, int(side * 0.08)), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        
-        radius = side / 2.0 - pen_circle.width()
-        
-        painter.setPen(pen_circle)
+
+        radius = side / 2.0 - self._pen_circle.width()
+
+        painter.setPen(self._pen_circle)
         painter.drawEllipse(QPointF(0, 0), radius, radius)
-        
+
         painter.save()
         painter.rotate(self._angle)
-        
+
         painter.setPen(Qt.NoPen)
-        painter.setBrush(color)
+        painter.setBrush(self._color)
         
         # Barra horizontal (raios laterais)
         painter.drawRect(int(-radius + 2), -5, int(radius * 2 - 4), 10)
@@ -1279,13 +1298,13 @@ class SessionCard(BaseCard):
         dmg = state.car_damage
         self.lbl_dmg_v.setText(f"{dmg:.0f}")
         dmg_color = T.BAD if dmg > 30 else (T.WARN if dmg > 5 else T.TXT_VALUE)
-        self.lbl_dmg_v.setStyleSheet(
+        T.set_style(self.lbl_dmg_v,
             f"color: {dmg_color}; background: transparent; border: none;")
 
         if state.flag:
             color = self.FLAG_COLORS.get(state.flag, "#ffffff")
             self.lbl_flag.setText(f"BANDEIRA {state.flag}")
-            self.lbl_flag.setStyleSheet(
+            T.set_style(self.lbl_flag,
                 f"color: #0d0f11; background-color: {color};"
                 f"border: none; border-radius: 0px; padding: 2px;")
             self.lbl_flag.setVisible(True)
@@ -1363,16 +1382,26 @@ class BrakesCard(BaseCard):
         for box, temp in zip((self.b_fl, self.b_fr, self.b_rl, self.b_rr), temps):
             color = T.brake_temp_color(temp)
             box.lbl_val.setText(f"{temp:.0f}")
-            box.lbl_val.setStyleSheet(
+            T.set_style(box.lbl_val,
                 f"color: {color}; background: transparent; border: none;")
             # Escala 0-900 °C
             box.bar.setValue(int(max(0.0, min(1.0, temp / 900.0)) * 100))
-            box.bar.setStyleSheet(
+            T.set_style(box.bar,
                 f"QProgressBar {{ background-color: {T.BG_APP}; border: none; }}"
                 f"QProgressBar::chunk {{ background-color: {color}; }}"
             )
 
         self.lbl_bias_v.setText(f"{bias * 100:.1f}" if bias > 0 else "--")
+
+
+def _transparent_layer(widget: QWidget) -> QPixmap:
+    """Imagem transparente do tamanho do widget, na densidade da tela dele."""
+    dpr = widget.devicePixelRatioF()
+    layer = QPixmap(max(1, round(widget.width() * dpr)),
+                    max(1, round(widget.height() * dpr)))
+    layer.setDevicePixelRatio(dpr)
+    layer.fill(Qt.transparent)
+    return layer
 
 
 class GForceCard(BaseCard):
@@ -1427,17 +1456,45 @@ class GForceCard(BaseCard):
 class _GForceCanvas(QWidget):
     """Área de desenho do GForceCard (separada por causa do paintEvent)."""
 
+    #: Pontos do rastro desenhados com o mesmo brilho
+    TRAIL_GROUP = 10
+
     def __init__(self, card: 'GForceCard'):
         super().__init__()
         self._card = card
         self.setMinimumSize(120, 120)
         self.setStyleSheet("background: transparent; border: none;")
 
-    def paintEvent(self, event):
-        card = self._card
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
+        # Tudo o que não muda entre um quadro e outro nasce aqui: o rastro
+        # sozinho criava 120 QColor por pintura, 60 vezes por segundo.
+        self._grid = None            # caixa, anéis e eixos, já desenhados
+        self._grid_key = None
+        self._dot_pen = QPen(QColor(T.BG_APP), 1)
+        self._dot_brushes = {c: QBrush(QColor(c)) for c in (T.OK, T.WARN, T.BAD)}
+        # O rastro é desenhado em grupos de mesmo brilho, do mais novo (forte)
+        # ao mais antigo (apagado): 12 chamadas ao Qt em vez de 120.
+        self._trail_pens = []
+        grupos = max(1, card.TRAIL_LEN // self.TRAIL_GROUP)
+        for i in range(grupos):
+            color = QColor(T.CH_GFORCE)
+            color.setAlpha(int(188 - 170 * (i / max(1, grupos - 1))))
+            self._trail_pens.append(QPen(color, 3, Qt.SolidLine, Qt.RoundCap))
 
+    def _grid_layer(self) -> QPixmap:
+        """Fundo do diagrama; só é refeito quando o tamanho muda."""
+        dpr = self.devicePixelRatioF()
+        key = (self.width(), self.height(), dpr)
+        if self._grid is None or self._grid_key != key:
+            self._grid = _transparent_layer(self)
+            self._grid_key = key
+            painter = QPainter(self._grid)
+            painter.setRenderHint(QPainter.Antialiasing)
+            self._paint_grid(painter)
+            painter.end()
+        return self._grid
+
+    def _paint_grid(self, painter: QPainter):
+        card = self._card
         w, h = self.width(), self.height()
         side = min(w, h) - 2
         cx, cy = w / 2.0, h / 2.0
@@ -1464,29 +1521,37 @@ class _GForceCanvas(QWidget):
         painter.setFont(QFont(T.FONT_MONO, 6))
         painter.drawText(int(cx + 3), int(cy - radius + 9), f"{card.MAX_G:.0f}g")
 
+    def paintEvent(self, event):
+        card = self._card
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.drawPixmap(0, 0, self._grid_layer())
+
+        w, h = self.width(), self.height()
+        cx, cy = w / 2.0, h / 2.0
+        radius = (min(w, h) - 2) / 2.0
+
         def to_screen(lat, lon):
             # +lat = direita → x cresce | +lon = aceleração → y sobe na tela
             x = cx + (max(-card.MAX_G, min(card.MAX_G, lat)) / card.MAX_G) * radius
             y = cy - (max(-card.MAX_G, min(card.MAX_G, lon)) / card.MAX_G) * radius
             return x, y
 
-        # Rastro (mais antigo = mais apagado)
-        trail = list(card._trail)
-        total = len(trail)
-        painter.setPen(Qt.NoPen)
-        for i, (lat, lon) in enumerate(trail):
-            color = QColor(T.CH_GFORCE)
-            color.setAlpha(int(18 + 170 * (i / max(1, total - 1))))
-            painter.setBrush(color)
-            x, y = to_screen(lat, lon)
-            painter.drawEllipse(int(x - 1), int(y - 1), 3, 3)
+        # Rastro, do grupo mais apagado para o mais forte
+        pontos = [QPointF(*to_screen(lat, lon)) for lat, lon in card._trail]
+        pontos.reverse()
+        for i in range(len(self._trail_pens) - 1, -1, -1):
+            grupo = pontos[i * self.TRAIL_GROUP:(i + 1) * self.TRAIL_GROUP]
+            if grupo:
+                painter.setPen(self._trail_pens[i])
+                painter.drawPoints(QPolygonF(grupo))
 
         # Ponto atual
         x, y = to_screen(card._lat, card._lon)
         g_total = (card._lat ** 2 + card._lon ** 2) ** 0.5
         dot = T.BAD if g_total > 2.0 else (T.WARN if g_total > 1.2 else T.OK)
-        painter.setPen(QPen(QColor(T.BG_APP), 1))
-        painter.setBrush(QColor(dot))
+        painter.setPen(self._dot_pen)
+        painter.setBrush(self._dot_brushes[dot])
         painter.drawEllipse(int(x - 4), int(y - 4), 9, 9)
 
         painter.end()
@@ -1506,6 +1571,31 @@ class TimeAxisItem(pg.AxisItem):
             else:
                 strings.append(f"{seconds}")
         return strings
+
+
+def thin_curve(x, y, pixels: float):
+    """
+    Reduz uma curva ao que cabe na tela, sem perder nenhum pico.
+
+    Uma volta de 2 min são 7.200 pontos em ~900 pixels. De cada grupo que cai
+    no mesmo pixel ficam só o mínimo e o máximo, NA ORDEM em que aconteceram:
+    a imagem é a mesma e o traçado custa uma fração. O modo "peak" do
+    pyqtgraph faz parecido, mas põe sempre o máximo antes do mínimo, e as
+    rampas de pedal saíam serrilhadas.
+    """
+    n = len(x)
+    por_pixel = int(n / max(1.0, pixels))
+    if por_pixel < 3:                 # dois de cada dois não economiza nada
+        return x, y
+    grupos = n // por_pixel
+    blocos = y[:grupos * por_pixel].reshape(grupos, por_pixel)
+    a, b = blocos.argmin(axis=1), blocos.argmax(axis=1)
+    base = np.arange(grupos) * por_pixel
+    idx = np.empty(grupos * 2 + 2, dtype=int)
+    idx[1:-1:2] = base + np.minimum(a, b)
+    idx[2:-1:2] = base + np.maximum(a, b)
+    idx[0], idx[-1] = 0, n - 1        # começo e fim exatos
+    return x[idx], y[idx]
 
 
 class CustomPlot(pg.PlotWidget):
@@ -1554,13 +1644,21 @@ class CustomPlot(pg.PlotWidget):
             f"color: {T.TXT_TITLE}; background: transparent; border: none;")
         self.hdr_name.adjustSize()
 
-        self.hdr_value = QLabel("--", self)
-        self.hdr_value.setFont(QFont(T.FONT_MONO, 10, QFont.Bold))
-        self.hdr_value.setStyleSheet(
-            f"color: {color or T.TXT_VALUE}; background: transparent; border: none;")
+        self.hdr_value = self._make_live_label(color or T.TXT_VALUE)
+        self.hdr_value.setText("--")
         self.hdr_value.adjustSize()
+        self._hdr_parts = []         # rótulos de `set_live_channels`
 
         self._reposition_header()
+
+    def _make_live_label(self, color: str) -> QLabel:
+        lbl = QLabel(self)
+        # Texto puro: sem isto o Qt procura HTML no texto a cada atualização
+        lbl.setTextFormat(Qt.PlainText)
+        lbl.setFont(QFont(T.FONT_MONO, 10, QFont.Bold))
+        lbl.setStyleSheet(
+            f"color: {color}; background: transparent; border: none;")
+        return lbl
 
     def _reposition_header(self):
         # O pyqtgraph dispara resizeEvent durante o próprio __init__, antes de
@@ -1569,25 +1667,156 @@ class CustomPlot(pg.PlotWidget):
             return
         x = self.Y_GUTTER + 8
         self.hdr_name.move(x, 4)
-        self.hdr_value.move(x + self.hdr_name.width() + 10, 1)
+        x += self.hdr_name.width() + 10
+        if self.__dict__.get("_hdr_parts"):
+            for lbl in self._hdr_parts:
+                lbl.move(x, 1)
+                x += lbl.width()
+        else:
+            self.hdr_value.move(x, 1)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._reposition_header()
 
-    def set_live_value(self, text: str, is_html: bool = False):
+    def draw_curve(self, curve, x: np.ndarray, y: np.ndarray):
+        """`setData` com os pontos já reduzidos à largura em que vão aparecer."""
+        view = self.getViewBox()
+        x0, x1 = view.viewRange()[0]
+        pixels = view.width()
+        if len(x) > 1 and x1 > x0:
+            pixels *= min(1.0, (x[-1] - x[0]) / (x1 - x0))
+        # Piso para a janela que ainda não foi montada (largura quase zero)
+        curve.setData(*thin_curve(x, y, max(200.0, pixels)))
+
+    def set_live_value(self, text: str):
         """Atualiza o valor ao vivo mostrado no cabeçalho do gráfico."""
-        if is_html:
-            self.hdr_value.setText(f"{text}&nbsp;<span style='color:{T.TXT_UNIT};'>{self._unit}</span>")
-        else:
-            self.hdr_value.setText(f"{text} {self._unit}".strip())
-        self.hdr_value.adjustSize()
+        texto = f"{text} {self._unit}".strip()
+        self.hdr_value.setText(texto)
+        # O rótulo só cresce: folga à direita não aparece, e `adjustSize` a
+        # cada quadro refaz a geometria do gráfico inteiro para nada.
+        if self.hdr_value.fontMetrics().horizontalAdvance(texto) > self.hdr_value.width():
+            self.hdr_value.adjustSize()
+
+    def set_live_channels(self, values, colors):
+        """
+        Vários canais no mesmo cabeçalho ("85 / 0 %"), cada um na sua cor.
+
+        Um rótulo por canal, criados na primeira chamada. Antes era um texto
+        HTML só, e o Qt montava um documento inteiro a cada quadro para trocar
+        dois números.
+        """
+        if not self._hdr_parts:
+            self.hdr_value.hide()
+            for i, color in enumerate(colors):
+                if i:
+                    self._add_header_part(" / ", "#aaaaaa")
+                self._add_header_part("", color)
+            if self._unit:
+                self._add_header_part(f" {self._unit}", T.TXT_UNIT)
+
+        mudou = False
+        for i, value in enumerate(values):
+            lbl, texto = self._hdr_parts[i * 2], str(value)
+            # Os dígitos têm todos a mesma largura: só passar de 9 para 10
+            # (ou de volta) tira os vizinhos do lugar
+            mudou = mudou or len(texto) != len(lbl.text())
+            lbl.setText(texto)
+        if mudou:
+            for lbl in self._hdr_parts:
+                lbl.adjustSize()
+            self._reposition_header()
+
+    def _add_header_part(self, text: str, color: str):
+        lbl = self._make_live_label(color)
+        lbl.setText(text)
+        lbl.show()
+        self._hdr_parts.append(lbl)
+
+
+class ReferenceTimesLabel(QWidget):
+    """
+    "Última · Ref · Est" ao lado dos gráficos.
+
+    Três rótulos de texto puro. O `Est` muda a cada quadro, e num rótulo HTML
+    único isso remontava a linha inteira a 60 Hz.
+
+    Cada um tem a largura do maior tempo possível, então trocar o texto não
+    mexe nos vizinhos. Em janela estreita o "Última" some inteiro, em vez de os
+    três aparecerem cortados: ele também está no histórico de voltas.
+    """
+
+    VAZIO = "--:--.---"
+    SPACING = 18
+
+    def __init__(self):
+        super().__init__()
+        self.lbl_last, self.lbl_ref, self.lbl_est = (
+            QLabel(self), QLabel(self), QLabel(self))
+        self._labels = ((self.lbl_last, "Última"), (self.lbl_ref, "Ref"),
+                        (self.lbl_est, "Est"))
+        for lbl, _ in self._labels:
+            lbl.setTextFormat(Qt.PlainText)
+            lbl.setFont(QFont(T.FONT_MONO, 10, QFont.Bold))
+            lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.set_times("", "", "")
+        self._measure()
+
+    def _measure(self):
+        for lbl, nome in self._labels:
+            lbl.ensurePolished()     # a fonte vem da folha de estilo da janela
+            fm = lbl.fontMetrics()
+            lbl.setFixedSize(fm.horizontalAdvance(f"{nome}: 00:00.000") + 4,
+                             fm.height() + 2)
+        self.updateGeometry()
+
+    def _width_of(self, labels) -> int:
+        return (sum(lbl.width() for lbl, _ in labels)
+                + self.SPACING * (len(labels) - 1))
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._width_of(self._labels), self.lbl_est.height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(self._width_of(self._labels[1:]), self.lbl_est.height())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._measure()
+        self._place()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place()
+
+    def _place(self):
+        """Encosta à direita e esconde o que não couber, da esquerda para lá."""
+        x = self.width()
+        for lbl, _ in reversed(self._labels):
+            x -= lbl.width()
+            lbl.move(x, (self.height() - lbl.height()) // 2)
+            lbl.setVisible(x >= 0)
+            x -= self.SPACING
+
+    def set_times(self, last: str, ref: str, est: str):
+        """Texto vazio em `ref` significa "sem referência" (tudo apagado)."""
+        self.lbl_last.setText(f"Última: {last or self.VAZIO}")
+        self.lbl_ref.setText(f"Ref: {ref or self.VAZIO}")
+        self.lbl_est.setText(f"Est: {est or self.VAZIO}")
+        T.set_style(self.lbl_last, "color: #aaaaaa; background: transparent;")
+        T.set_style(self.lbl_ref, f"color: {'#eedd82' if ref else '#888888'};"
+                                  "background: transparent;")
+        T.set_style(self.lbl_est, f"color: {'#aaaaaa' if ref else '#888888'};"
+                                  "background: transparent;")
 
 
 class LapHistoryTable(QTableWidget):
     def __init__(self):
         super(LapHistoryTable, self).__init__(0, 6)
-        self.setHorizontalHeaderLabels(["VOLTA", "S1", "S2", "S3", "TEMPO", "Δ BEST"])
+        # "Nº" e não "VOLTA": o painel já se chama Histórico de Voltas, e a
+        # sobra vai para as duas últimas colunas
+        self.setHorizontalHeaderLabels(["Nº", "S1", "S2", "S3", "TEMPO", "Δ BEST"])
         self._best_row = -1
         self.setStyleSheet(f"""
             QTableWidget {{
@@ -1615,9 +1844,9 @@ class LapHistoryTable(QTableWidget):
         self.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        # TEMPO e Δ BEST dividem a sobra: são as colunas que o piloto lê de
-        # longe, e as de setor já se ajustam ao conteúdo
-        self.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        # TEMPO é a coluna que o piloto lê de longe: tem a largura do conteúdo
+        # garantida. Dividindo a sobra com o Δ ela virava "1:…"
+        self.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
         self.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.verticalHeader().setVisible(False)
@@ -1949,6 +2178,30 @@ class TrackMapWidget(QWidget):
         self._marker_gas = 0.0
         self._marker_brake = 0.0
 
+        # As três camadas viram imagens. O mapa é repintado a ~12 Hz, e
+        # redesenhar a pista e o ghost inteiros (e a volta atual desde a
+        # largada) custava mais a cada segundo que passava da volta.
+        self._bounds = None          # (min_x, max_x, min_z, max_z) em uso
+        self._bounds_version = 0
+        self._static_layer = None    # pista + ghost
+        self._static_key = None
+        self._live_layer = None      # volta atual, desenhada aos pedaços
+        self._live_key = None
+        self._live_drawn = 0         # pontos que já estão em `_live_layer`
+
+    # Pedal acima disto pinta o trecho
+    PEDAL_ON = 0.1
+    #: Folga ao ampliar os limites quando só existe a volta em andamento
+    BOUNDS_SLACK = 0.25
+
+    @staticmethod
+    def _pedal_color(gas: float, brake: float) -> str:
+        if brake > TrackMapWidget.PEDAL_ON:
+            return T.CH_BRAKE
+        if gas > TrackMapWidget.PEDAL_ON:
+            return T.CH_THROTTLE
+        return "#FFEA00"
+
     def set_data(self, x, z, gas=None, brake=None):
         """Define o traçado do ghost de referência (camada 2, sobre o cinza).
         Se não houver base trace ainda, usa estes dados também como base cinza."""
@@ -1965,7 +2218,7 @@ class TrackMapWidget(QWidget):
             self._bg_x = list(x[:n])
             self._bg_z = list(z[:n])
 
-        self.update()
+        self._reset_bounds()
 
     def set_base_trace(self, x, z):
         """Fixa o traçado cinza permanente da pista com coordenadas reais.
@@ -1975,15 +2228,41 @@ class TrackMapWidget(QWidget):
         if n >= 2:
             self._bg_x = list(x[:n])
             self._bg_z = list(z[:n])
-            self.update()
+            self._reset_bounds()
 
     def set_live_data(self, x, z, gas, brake):
-        """Define o traçado ao vivo da volta atual (colorido)."""
+        """
+        Define o traçado ao vivo da volta atual (colorido).
+
+        Durante a volta os dados são os de antes mais alguns pontos no fim.
+        Nesse caso só o pedaço novo é copiado (e depois desenhado).
+        """
         n = min(len(x or []), len(z or []), len(gas or []), len(brake or []))
-        self._live_x = list(x[:n]) if n else []
-        self._live_z = list(z[:n]) if n else []
-        self._live_gas = list(gas[:n]) if n else []
-        self._live_brake = list(brake[:n]) if n else []
+        k = len(self._live_x)
+        continua = (0 < k <= n
+                    and x[0] == self._live_x[0] and z[0] == self._live_z[0]
+                    and x[k - 1] == self._live_x[-1] and z[k - 1] == self._live_z[-1])
+        if continua:
+            if k == n:
+                return
+            self._live_x.extend(x[k:n])
+            self._live_z.extend(z[k:n])
+            self._live_gas.extend(gas[k:n])
+            self._live_brake.extend(brake[k:n])
+        else:
+            self._live_x = list(x[:n]) if n else []
+            self._live_z = list(z[:n]) if n else []
+            self._live_gas = list(gas[:n]) if n else []
+            self._live_brake = list(brake[:n]) if n else []
+            self._live_drawn = 0
+            if len(self._bg_x) < 2 and len(self._ghost_x) < 2:
+                self._bounds = None
+        self.update()
+
+    def _reset_bounds(self):
+        """Pista ou ghost mudou: refaz enquadramento e camadas."""
+        self._bounds = None
+        self._static_layer = None
         self.update()
 
     def set_marker(self, x, z, gas=0.0, brake=0.0):
@@ -1993,142 +2272,154 @@ class TrackMapWidget(QWidget):
         self._marker_brake = brake
         self.update()
 
+    # -- enquadramento --------------------------------------------------------
+
+    def _update_bounds(self) -> bool:
+        """
+        Define que retângulo do mundo cabe no widget. False = nada a mostrar.
+
+        Vale o melhor traçado que houver: a pista, senão o ghost. Na primeira
+        volta de uma pista nova só existe a volta em andamento, e aí os
+        limites crescem com FOLGA quando o carro sai deles: sem ela mudariam a
+        cada ponto, e cada mudança obriga a redesenhar tudo.
+        """
+        for xs, zs in ((self._bg_x, self._bg_z), (self._ghost_x, self._ghost_z)):
+            if len(xs) >= 2:
+                if self._bounds is None:
+                    self._set_bounds(min(xs), max(xs), min(zs), max(zs))
+                return True
+        if len(self._live_x) < 2:
+            return False
+
+        if self._bounds is None:
+            novos_x, novos_z = self._live_x, self._live_z
+            x0, x1, z0, z1 = novos_x[0], novos_x[0], novos_z[0], novos_z[0]
+        else:
+            novos_x = self._live_x[self._live_drawn:] or self._live_x[-1:]
+            novos_z = self._live_z[self._live_drawn:] or self._live_z[-1:]
+            x0, x1, z0, z1 = self._bounds
+        lo_x, hi_x = min(novos_x), max(novos_x)
+        lo_z, hi_z = min(novos_z), max(novos_z)
+        if (self._bounds is not None and lo_x >= x0 and hi_x <= x1
+                and lo_z >= z0 and hi_z <= z1):
+            return True
+        folga = self.BOUNDS_SLACK * max(max(hi_x, x1) - min(lo_x, x0),
+                                        max(hi_z, z1) - min(lo_z, z0), 100.0)
+        self._set_bounds(x0 if lo_x >= x0 else lo_x - folga,
+                         x1 if hi_x <= x1 else hi_x + folga,
+                         z0 if lo_z >= z0 else lo_z - folga,
+                         z1 if hi_z <= z1 else hi_z + folga)
+        return True
+
+    def _set_bounds(self, min_x, max_x, min_z, max_z):
+        self._bounds = (min_x, max_x, min_z, max_z)
+        self._bounds_version += 1
+
+    def _transform(self):
+        """`(escala, dx, dz)`: sx = x * escala + dx; sy = -z * escala + dz."""
+        min_x, max_x, min_z, max_z = self._bounds
+        w, h = self.width(), self.height()
+        margin = 15
+        scale = min((w - margin * 2) / max(1.0, max_x - min_x),
+                    (h - margin * 2) / max(1.0, max_z - min_z))
+        return (scale,
+                w / 2 - (min_x + max_x) / 2 * scale,
+                h / 2 + (min_z + max_z) / 2 * scale)
+
+    # -- camadas -------------------------------------------------------------
+
+    def _draw_pedal_trace(self, painter, xs, zs, gas, brake, start, alpha, width):
+        """
+        Traçado colorido pelo pedal, em trechos contínuos de mesma cor.
+
+        Começa um ponto antes de `start`, para emendar com o que já estava
+        desenhado.
+        """
+        scale, dx, dz = self._transform()
+        cor_atual, poly = None, QPolygonF()
+
+        def descarrega():
+            if cor_atual is not None and len(poly) >= 2:
+                color = QColor(cor_atual)
+                color.setAlpha(alpha)
+                painter.setPen(QPen(color, width, Qt.SolidLine, Qt.RoundCap,
+                                    Qt.RoundJoin))
+                painter.drawPolyline(poly)
+
+        for i in range(max(0, start - 1), len(xs)):
+            p = QPointF(xs[i] * scale + dx, -zs[i] * scale + dz)
+            cor = self._pedal_color(gas[i] if i < len(gas) else 0.0,
+                                    brake[i] if i < len(brake) else 0.0)
+            if cor != cor_atual:
+                descarrega()
+                ultimo = poly.last() if len(poly) else None
+                poly = QPolygonF()
+                if ultimo is not None:
+                    poly.append(ultimo)
+                cor_atual = cor
+            poly.append(p)
+        descarrega()
+
+    def _layer_key(self):
+        return (self.width(), self.height(), self.devicePixelRatioF(),
+                self._bounds_version)
+
+    def _render_static_layer(self) -> QPixmap:
+        """Pista em cinza e, por cima, o ghost translúcido."""
+        key = self._layer_key()
+        if self._static_layer is not None and self._static_key == key:
+            return self._static_layer
+        layer = _transparent_layer(self)
+        painter = QPainter(layer)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if len(self._bg_x) >= 2:
+            scale, dx, dz = self._transform()
+            painter.setPen(QPen(QColor("#555555"), 2.0, Qt.SolidLine,
+                                Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPolyline(QPolygonF(
+                [QPointF(px * scale + dx, -pz * scale + dz)
+                 for px, pz in zip(self._bg_x, self._bg_z)]))
+        if len(self._ghost_x) >= 2 and self._ghost_gas and self._ghost_brake:
+            self._draw_pedal_trace(painter, self._ghost_x, self._ghost_z,
+                                   self._ghost_gas, self._ghost_brake,
+                                   0, 80, 2.0)
+        painter.end()
+        self._static_layer, self._static_key = layer, key
+        return layer
+
+    def _render_live_layer(self) -> QPixmap:
+        """Volta atual: só os pontos que chegaram desde a última pintura."""
+        key = self._layer_key()
+        if self._live_layer is None or self._live_key != key or self._live_drawn == 0:
+            self._live_layer, self._live_key = _transparent_layer(self), key
+            self._live_drawn = 0
+        n = len(self._live_x)
+        if n >= 2 and n > self._live_drawn:
+            painter = QPainter(self._live_layer)
+            painter.setRenderHint(QPainter.Antialiasing)
+            self._draw_pedal_trace(painter, self._live_x, self._live_z,
+                                   self._live_gas, self._live_brake,
+                                   self._live_drawn, 255, 2.8)
+            painter.end()
+            self._live_drawn = n
+        return self._live_layer
+
     def paintEvent(self, event):
+        if not self._update_bounds():
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        painter.drawPixmap(0, 0, self._render_static_layer())
+        painter.drawPixmap(0, 0, self._render_live_layer())
 
-        # Determina a bounding box usando o melhor traçado disponível
-        ref_x = self._bg_x if len(self._bg_x) >= 2 else (
-            self._ghost_x if len(self._ghost_x) >= 2 else self._live_x)
-        ref_z = self._bg_z if len(self._bg_z) >= 2 else (
-            self._ghost_z if len(self._ghost_z) >= 2 else self._live_z)
-
-        if not ref_x or len(ref_x) < 2:
-            return
-
-        min_x, max_x = min(ref_x), max(ref_x)
-        min_z, max_z = min(ref_z), max(ref_z)
-
-        w, h = self.width(), self.height()
-        range_x = max(1.0, max_x - min_x)
-        range_z = max(1.0, max_z - min_z)
-
-        margin = 15
-        avail_w = w - margin * 2
-        avail_h = h - margin * 2
-
-        scale = min(avail_w / range_x, avail_h / range_z)
-
-        cx = (min_x + max_x) / 2
-        cz = (min_z + max_z) / 2
-
-        def to_screen(px, pz):
-            sx = (px - cx) * scale + w / 2
-            sy = -(pz - cz) * scale + h / 2
-            return QPointF(sx, sy)
-
-        # --- Camada 1: traçado cinza permanente (layout da pista) ---
-        draw_bg_x = self._bg_x if len(self._bg_x) >= 2 else []
-        draw_bg_z = self._bg_z if len(self._bg_z) >= 2 else []
-        if draw_bg_x:
-            poly_bg = QPolygonF([to_screen(px, pz) for px, pz in zip(draw_bg_x, draw_bg_z)])
-            pen_bg = QPen(QColor("#555555"), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-            painter.setPen(pen_bg)
-            painter.drawPolyline(poly_bg)
-
-        # --- Camada 2: traçado do ghost (colorido, translúcido) ---
-        if self._ghost_x and len(self._ghost_x) >= 2 and self._ghost_gas and self._ghost_brake:
-            n_ghost = len(self._ghost_x)
-            current_color = None
-            current_poly = QPolygonF()
-
-            for i in range(n_ghost):
-                p = to_screen(self._ghost_x[i], self._ghost_z[i])
-                g = self._ghost_gas[i] if i < len(self._ghost_gas) else 0.0
-                b = self._ghost_brake[i] if i < len(self._ghost_brake) else 0.0
-
-                if b > 0.1:
-                    base_col = QColor(T.CH_BRAKE)
-                elif g > 0.1:
-                    base_col = QColor(T.CH_THROTTLE)
-                else:
-                    base_col = QColor("#FFEA00")
-
-                col = QColor(base_col.red(), base_col.green(), base_col.blue(), 80)
-
-                if col != current_color:
-                    if len(current_poly) >= 2:
-                        pen_ghost = QPen(current_color, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-                        painter.setPen(pen_ghost)
-                        painter.drawPolyline(current_poly)
-                    last_pt = current_poly.last() if not current_poly.isEmpty() else None
-                    current_poly = QPolygonF()
-                    if last_pt:
-                        current_poly.append(last_pt)
-                    current_color = col
-
-                current_poly.append(p)
-
-            if len(current_poly) >= 2 and current_color is not None:
-                pen_ghost = QPen(current_color, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-                painter.setPen(pen_ghost)
-                painter.drawPolyline(current_poly)
-
-        # --- Camada 3: traçado ao vivo colorido ---
-        if self._live_x and len(self._live_x) >= 2:
-            n_live = len(self._live_x)
-            current_color = None
-            current_poly = QPolygonF()
-
-            for i in range(n_live):
-                p = to_screen(self._live_x[i], self._live_z[i])
-                g = self._live_gas[i] if i < len(self._live_gas) else 0.0
-                b = self._live_brake[i] if i < len(self._live_brake) else 0.0
-
-                if b > 0.1:
-                    col = QColor(T.CH_BRAKE)
-                elif g > 0.1:
-                    col = QColor(T.CH_THROTTLE)
-                else:
-                    col = QColor("#FFEA00")
-
-                if col != current_color:
-                    if len(current_poly) >= 2:
-                        pen_live = QPen(current_color, 2.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-                        painter.setPen(pen_live)
-                        painter.drawPolyline(current_poly)
-                    last_pt = current_poly.last() if not current_poly.isEmpty() else None
-                    current_poly = QPolygonF()
-                    if last_pt:
-                        current_poly.append(last_pt)
-                    current_color = col
-
-                current_poly.append(p)
-
-            if len(current_poly) >= 2 and current_color is not None:
-                pen_live = QPen(current_color, 2.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-                painter.setPen(pen_live)
-                painter.drawPolyline(current_poly)
-
-        # --- Camada 4: marcador do carro (bolinha) ---
+        # Marcador do carro (bolinha), na cor do pedal que está pisado
         if self._marker_x is not None and self._marker_z is not None:
-            mp = to_screen(self._marker_x, self._marker_z)
-
-            g = getattr(self, '_marker_gas', 0.0)
-            b = getattr(self, '_marker_brake', 0.0)
-
-            if b > 0.1:
-                marker_color = QColor(T.CH_BRAKE)
-            elif g > 0.1:
-                marker_color = QColor(T.CH_THROTTLE)
-            elif g <= 0.1 and b <= 0.1:
-                marker_color = QColor("#FFEA00")
-            else:
-                marker_color = QColor("#0000FF")
-
+            scale, dx, dz = self._transform()
             painter.setPen(Qt.NoPen)
-            painter.setBrush(marker_color)
-            painter.drawEllipse(mp, 5, 5)
+            painter.setBrush(QColor(self._pedal_color(self._marker_gas,
+                                                      self._marker_brake)))
+            painter.drawEllipse(QPointF(self._marker_x * scale + dx,
+                                        -self._marker_z * scale + dz), 5, 5)
 
 
 class TrackMapCard(BaseCard):

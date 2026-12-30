@@ -25,7 +25,9 @@ from core.models import TelemetryState
 from core.session_manager import (
     SessionManager, _read_json_safe, _write_json_atomic, _read_ideal_ghost,
     IDEAL_GHOST_FILENAME, IDEAL_GHOST_LEGACY_FILENAME,
+    LAP_CHANNELS, LAP_TIME_WAIT_FRAMES, WHEELS, parse_lap_time_ms,
 )
+import core.session_manager as sm_mod
 
 results = []
 
@@ -512,6 +514,220 @@ try:
     check("tempo de volta anterior ao app não cria volta fantasma",
           len(sm8.completed_laps) == 0 and len(sm8.historic_laps) == 0,
           f"completed={len(sm8.completed_laps)} historic={len(sm8.historic_laps)}")
+
+    # --- 12. Tempo de volta em texto -----------------------------------------
+    for texto, esperado in (("1:23.456", 83456), ("1:23.5", 83500), ("1:23.45", 83450),
+                            ("1:23.4567", 83456), ("59.999", 59999), ("1:23:456", 83456),
+                            ("1:03.029", 63029), ("", 0), ("--:--.---", 0),
+                            (None, 0), ("abc", 0)):
+        check(f"parse_lap_time_ms({texto!r}) = {esperado}",
+              parse_lap_time_ms(texto) == esperado, str(parse_lap_time_ms(texto)))
+
+    # --- 13. Todos os canais gravados, sempre do mesmo tamanho ----------------
+    def _roda(sm, lap_number, last_time="", de=0, ate=100, lap_ms=LAP_MS,
+              velocidade=150.0, **extra):
+        """Quadros de uma volta com TODOS os canais que a análise usa."""
+        for i in range(de, ate):
+            norm = i / 100.0
+            ms = int(norm * lap_ms)
+            campos = dict(
+                current_time=f"{ms // 60000}:{(ms % 60000) // 1000:02d}.{ms % 1000:03d}",
+                last_time=last_time, best_time=last_time, lap_number=lap_number,
+                distance_traveled=norm * TRACK_M, track_position=norm,
+                speed_kmh=velocidade, gas=0.8,
+                sector_index=0 if norm < 0.33 else (1 if norm < 0.66 else 2),
+                g_lat=1.2, g_lon=-0.7, fuel=60.0 - norm, max_rpm=9250.0,
+                tyre_wear=[98.0 - norm, 97.0, 96.0, 95.0],
+                tyre_temp=[80.0, 81.0, 82.0, 83.0],
+                tyre_pressure=[26.0, 26.5, 27.0, 27.5],
+                car_x=norm * 1000, car_z=norm * 500)
+            campos.update(extra)
+            sm.process_state(_state(**campos))
+
+    sm13 = SessionManager(data_dir=os.path.join(work, "canais"))
+    _roda(sm13, 1)
+    ao_vivo = sm13.current_lap_data
+    tamanhos = {c: len(v) for c, v in ao_vivo.items()}
+    check("todo canal de LAP_CHANNELS é gravado no mesmo passo",
+          set(tamanhos) == set(LAP_CHANNELS) and set(tamanhos.values()) == {100},
+          str({c: n for c, n in tamanhos.items() if n != 100}))
+    _roda(sm13, 2, "1:29.745", ate=5)       # o tempo oficial chega na volta nova
+    gravada = sm13.telemetry_for(sm13.completed_laps[0])
+    check("g_lon, combustível e pneus sobrevivem à gravação",
+          gravada["g_lon"][10] == -0.7 and gravada["fuel"][50] == 59.5
+          and [gravada[f"tyre_temp_{r}"][0] for r in WHEELS] == [80.0, 81.0, 82.0, 83.0]
+          and [gravada[f"tyre_press_{r}"][0] for r in WHEELS] == [26.0, 26.5, 27.0, 27.5]
+          and gravada["tyre_wear_fl"][50] == 97.5,
+          f"wear_fl={gravada['tyre_wear_fl'][50]}")
+    check("o giro máximo do carro vai para os metadados da volta",
+          sm13.completed_laps[0]["record"].max_rpm == 9250.0,
+          str(sm13.completed_laps[0]["record"].max_rpm))
+
+    # --- 14. Pausa e replay não gravam nada ------------------------------------
+    sm14 = SessionManager(data_dir=os.path.join(work, "pausa"))
+    _roda(sm14, 1, ate=40)
+    congelado = sm14.current_lap_data["times"][-1]
+    for flag in ("is_paused", "is_replay"):
+        # No replay o jogo mostra OUTRO ponto da pista, com outro cronômetro
+        _roda(sm14, 7, "1:11.111", de=70, ate=90, **{flag: True})
+        check(f"{flag}: nenhum ponto entra na volta e nada fecha",
+              len(sm14.current_lap_data["times"]) == 40
+              and sm14.current_lap_data["times"][-1] == congelado
+              and not sm14.completed_laps and sm14.session_index == 0,
+              f"{len(sm14.current_lap_data['times'])} pontos, "
+              f"{len(sm14.completed_laps)} voltas")
+    _roda(sm14, 1, de=40)
+    _cross_line(sm14, 2, "", "1:29.745")
+    check("a volta continua de onde parou depois da pausa",
+          len(sm14.completed_laps) == 1
+          and len(sm14.telemetry_for(sm14.completed_laps[0])["times"]) == 100)
+
+    # --- 15. Volta abortada não herda o tempo da anterior -----------------------
+    def _so_espera(sm, lap_number, last_time, quadros=LAP_TIME_WAIT_FRAMES + 5):
+        """Quadros depois da linha em que o jogo NÃO publica tempo novo."""
+        for i in range(quadros):
+            ms = 10 + i * 16
+            sm.process_state(_state(
+                current_time=f"0:{ms // 1000:02d}.{ms % 1000:03d}", last_time=last_time,
+                lap_number=lap_number, distance_traveled=i * 0.7,
+                track_position=i * 1e-4, sector_index=0, fuel=58.0))
+
+    sm15 = SessionManager(data_dir=os.path.join(work, "abortada"))
+    _roda(sm15, 1)
+    _cross_line(sm15, 2, "", "1:29.745")
+    _roda(sm15, 2, "1:29.745", de=4, ate=70)     # volta 2 interrompida: restart
+    _so_espera(sm15, 2, "1:29.745")
+    check("volta abortada entra sem tempo nenhum",
+          len(sm15.completed_laps) == 2 and sm15.completed_laps[1]["lap_time_str"] == "",
+          str([(l["lap_number"], l["lap_time_str"]) for l in sm15.completed_laps]))
+
+    # Repetir o tempo da volta anterior no milésimo NÃO é volta abortada
+    lap_ms = 89745
+    sm15b = SessionManager(data_dir=os.path.join(work, "tempo_igual"))
+    _roda(sm15b, 1, lap_ms=lap_ms)
+    _cross_line(sm15b, 2, "", "1:29.745")
+    _roda(sm15b, 2, "1:29.745", de=4, lap_ms=lap_ms)
+    sm15b.process_state(_state(current_time="1:29.700", last_time="1:29.745", lap_number=2,
+                               distance_traveled=TRACK_M * 0.999, track_position=0.999,
+                               sector_index=2, fuel=58.0))
+    _so_espera(sm15b, 3, "1:29.745")
+    check("duas voltas seguidas com o mesmo tempo são duas voltas",
+          [l["lap_time_str"] for l in sm15b.completed_laps] == ["1:29.745"] * 2,
+          str([l["lap_time_str"] for l in sm15b.completed_laps]))
+
+    # --- 16. S2 sem S1 -----------------------------------------------------------
+    # App aberto no meio do setor 2: não há S1 para descontar
+    sm16 = SessionManager(data_dir=os.path.join(work, "sem_s1"))
+    _roda(sm16, 1, de=40, ate=80)
+    check("S2 não é calculado quando o S1 não foi visto",
+          sm16.current_sector_times[1] == 0, str(sm16.current_sector_times))
+
+    # --- 17. Volta ideal costurada -------------------------------------------------
+    # Três voltas, cada uma com UM setor melhor que o das outras
+    def _volta_por_setor(sm, numero, anterior, s_ms, v):
+        """Volta em que cada setor leva o tempo pedido."""
+        total = sum(s_ms)
+        ini = [0, s_ms[0], s_ms[0] + s_ms[1]]
+        for i in range(120):
+            setor, frac = i // 40, (i % 40) / 40.0
+            ms = int(ini[setor] + frac * s_ms[setor])
+            sm.process_state(_state(
+                current_time=f"{ms // 60000}:{(ms % 60000) // 1000:02d}.{ms % 1000:03d}",
+                last_time=anterior, lap_number=numero, fuel=60.0, speed_kmh=v,
+                distance_traveled=(setor + frac) * TRACK_M / 3,
+                track_position=(setor + frac) / 3, sector_index=setor,
+                car_x=float(i), car_z=float(-i), gas=0.8))
+        novo = f"{total // 60000}:{(total % 60000) // 1000:02d}.{total % 1000:03d}"
+        _cross_line(sm, numero + 1, anterior, novo)
+        return novo
+
+    ideal_dir = os.path.join(work, "ideal_costurada")
+    sm17 = SessionManager(data_dir=ideal_dir)
+    lidos = []
+    ler_original = sm_mod._read_ideal_ghost
+    sm_mod._read_ideal_ghost = lambda p: (lidos.append(p), ler_original(p))[1]
+    try:
+        t = _volta_por_setor(sm17, 1, "", (30000, 32000, 31000), 100.0)
+        t = _volta_por_setor(sm17, 2, t, (31000, 30000, 31500), 200.0)
+        t = _volta_por_setor(sm17, 3, t, (30500, 33100, 29000), 300.0)
+    finally:
+        sm_mod._read_ideal_ghost = ler_original
+    ideal = sm17.ideal_lap_ghost
+    tel = ideal["telemetry"]
+    check("a volta ideal reúne o melhor de cada setor",
+          ideal["metadata"]["sector_times_ms"] == [30000, 30000, 29000]
+          and ideal["metadata"]["lap_time_str"] == "1:29.000",
+          str(ideal["metadata"].get("sector_times_ms")))
+    de_onde = [{tel["speed"][i] for i, s in enumerate(tel["sector"]) if s == n}
+               for n in range(3)]
+    check("cada trecho vem da volta que fez aquele setor",
+          de_onde == [{100.0}, {200.0}, {300.0}], str(de_onde))
+    ts = tel["times"]
+    check("o relógio da costura só anda para a frente",
+          all(b > a for a, b in zip(ts, ts[1:])) and 87.0 < ts[-1] < 89.0,
+          f"{ts[0]} -> {ts[-1]}")
+    i2, i3 = tel["sector"].index(1), tel["sector"].index(2)
+    check("cada setor começa na soma dos melhores anteriores",
+          abs(ts[i2] - 30.0) < 0.01 and abs(ts[i3] - 60.0) < 0.01,
+          f"S2 em {ts[i2]}, S3 em {ts[i3]}")
+    check("a distância da costura é crescente",
+          all(b >= a for a, b in zip(tel["distance"], tel["distance"][1:])))
+    check("a volta ideal guarda todos os canais, do mesmo tamanho",
+          set(tel) == set(LAP_CHANNELS) and len({len(v) for v in tel.values()}) == 1,
+          str(set(LAP_CHANNELS) - set(tel)))
+    check("o disco é lido uma vez, não a cada setor", len(lidos) == 1, f"{len(lidos)} leituras")
+    sm17.flush_ideal_lap()
+    relida = SessionManager(data_dir=ideal_dir)
+    relida.auto_load_ghosts(_state())
+    check("a volta ideal gravada é a que estava em memória",
+          relida.ideal_lap_ghost["metadata"]["sector_times_ms"] == [30000, 30000, 29000]
+          and relida.ideal_lap_ghost["telemetry"]["times"] == ts)
+
+    # Setor cortando a pista ou saindo do box não é meta que se repita
+    for nome, extra in (("sujo", {"tyres_out": 4}),
+                        ("de box", {"in_pit_lane": True})):
+        smx = SessionManager(data_dir=os.path.join(work, f"ideal_{nome}"))
+        _roda(smx, 1, ate=50, **extra)
+        check(f"setor {nome} não entra na volta ideal",
+              not smx.ideal_lap_ghost["telemetry"]["times"]
+              and smx.current_sector_times[0] > 0)
+
+    # Uma primeira volta incompleta não vira "volta ideal de 30 segundos"
+    smy = SessionManager(data_dir=os.path.join(work, "ideal_parcial"))
+    _roda(smy, 1, ate=50)
+    check("volta ideal sem os três setores fica sem tempo",
+          smy.ideal_lap_ghost["telemetry"]["times"]
+          and smy.ideal_lap_ghost["metadata"]["lap_time_str"] == "")
+
+    # Teleporte ao box: o índice volta para trás e NÃO fecha o setor
+    smz = SessionManager(data_dir=os.path.join(work, "teleporte"))
+    _roda(smz, 1, de=40, ate=60)
+    smz.process_state(_state(current_time="0:55.000", lap_number=1, sector_index=0,
+                             distance_traveled=10.0, fuel=60.0))
+    check("voltar de setor (teleporte) não alimenta a volta ideal",
+          not smz.ideal_lap_ghost["telemetry"]["times"])
+
+    # --- 18. A volta em andamento não cresce sem limite ---------------------------
+    sm18 = SessionManager(data_dir=os.path.join(work, "limite"))
+    teto = sm_mod.MAX_LAP_SAMPLES
+    sm_mod.MAX_LAP_SAMPLES = 100
+    try:
+        for i in range(1000):
+            sm18.process_state(_state(
+                current_time=f"{i // 60}:{i % 60:02d}.000", lap_number=1,
+                distance_traveled=float(i), fuel=60.0))
+    finally:
+        sm_mod.MAX_LAP_SAMPLES = teto
+    d = sm18.current_lap_data
+    check("a volta em andamento respeita o teto e mantém o começo e o fim",
+          len(d["times"]) <= 100 and d["times"][0] == 0.0 and d["times"][-1] == 999.0
+          and len({len(v) for v in d.values()}) == 1, f"{len(d['times'])} pontos")
+    antes = len(d["times"])
+    for _ in range(50):
+        sm18.process_state(_state(current_time="16:39.000", lap_number=1,
+                                  distance_traveled=999.0, fuel=60.0))
+    check("quadro repetido (carro parado) não acumula ponto",
+          len(sm18.current_lap_data["times"]) == antes)
 
 finally:
     shutil.rmtree(work, ignore_errors=True)

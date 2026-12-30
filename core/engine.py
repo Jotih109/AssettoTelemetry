@@ -6,6 +6,7 @@ A cada ciclo (padrão: 60 Hz) chama provider.get_state(), aplica
 cálculos de engenharia e emite o sinal on_update para a UI.
 """
 
+import threading
 import time
 import traceback
 from PyQt5.QtCore import QThread, pyqtSignal
@@ -51,12 +52,29 @@ class TelemetryEngine(QThread):
 
     def __init__(self, provider: TelemetryProvider, hz: int = 60):
         super().__init__()
+        if not hz or hz <= 0:
+            raise ValueError(f"hz precisa ser maior que zero (veio {hz!r})")
         self.provider = provider
         self.hz = hz
-        self._running = False
+        #: Pedido de parada. É um Event, e não um booleano, por dois motivos:
+        #: `run()` ligava a flag ao começar, então um `stop()` que chegasse
+        #: antes da thread arrancar era desfeito e a janela travava no `wait()`;
+        #: e com o jogo fechado, sair esperava o `sleep` de 1 s terminar.
+        self._stop_event = threading.Event()
+
+    def start(self, *args):
+        # Limpa aqui, na thread de quem chama, e não em `run()`: assim um
+        # `stop()` posterior nunca é apagado.
+        self._stop_event.clear()
+        super().start(*args)
 
     def run(self):
-        self._running = True
+        try:
+            self._loop()
+        finally:
+            self.provider.close()
+
+    def _loop(self):
         sleep_time = 1.0 / self.hz
         # Relógio de DEADLINE ABSOLUTO, não "durma sleep_time a cada volta":
         # connect() + get_state() + os cálculos consomem parte do orçamento
@@ -66,12 +84,12 @@ class TelemetryEngine(QThread):
         # testável sem tempo real; aqui só se chama ela.
         next_tick = time.perf_counter()
 
-        while self._running:
+        while not self._stop_event.is_set():
             try:
                 # 1. Conecta ou re-conecta ao provider
                 if not self.provider.connect():
                     self.on_update.emit(TelemetryState(is_connected=False))
-                    time.sleep(1.0)
+                    self._stop_event.wait(1.0)
                     next_tick = time.perf_counter()
                     continue
 
@@ -91,16 +109,17 @@ class TelemetryEngine(QThread):
                 # Imprime o traceback completo sem fechar a thread
                 print("[Engine] ERRO no ciclo de telemetria:")
                 traceback.print_exc()
-                time.sleep(0.5)  # Pausa antes de tentar novamente
+                self._stop_event.wait(0.5)  # Pausa antes de tentar novamente
                 next_tick = time.perf_counter()
 
             next_tick, atraso = _next_deadline(next_tick, sleep_time, time.perf_counter())
             if atraso > 0:
+                # `time.sleep`, e não o Event: no Windows a espera do Event anda
+                # em passos de ~15 ms, e isso derrubaria os 60 Hz. São no máximo
+                # 16 ms de atraso para perceber a parada.
                 time.sleep(atraso)
-
-        self.provider.close()
 
     def stop(self):
         """Para a thread de forma segura, aguardando o ciclo atual terminar."""
-        self._running = False
+        self._stop_event.set()
         self.wait()

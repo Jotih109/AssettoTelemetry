@@ -1,14 +1,15 @@
-import collections
+import math
 import os
 import time
 import traceback
 from PyQt5.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QGridLayout,
-    QPushButton, QSizePolicy, QSplitter, QProgressBar, QSlider, QScrollArea,
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+    QPushButton, QSizePolicy, QSplitter, QSlider, QScrollArea,
     QTabWidget,
 )
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont, QColor
+import numpy as np
 import pyqtgraph as pg
 
 from core.models import TelemetryState
@@ -20,16 +21,17 @@ from ui.sidebar_panel import SidebarPanel
 from ui.components import (
     TopMetricCard, SectorsCard, CustomPlot, LapHistoryTable, GhostSelectorCard, LapSelectorCard,
     GForceCard, WeatherCard, SessionCard, AssistsCard, BrakesCard, TireCard,
-    CornerAnalysisTable, EngineerPanel,
+    CornerAnalysisTable, EngineerPanel, ReferenceTimesLabel,
 )
 
 from core import corner_analysis as ca
 from core.race_engineer import RaceEngineer, ATTENTION, CRITICAL, INFO
 from core.live_coach import LiveCoach
-from core.corner_bests import CornerBestStore, map_signature
+from core.corner_bests import map_signature
 from core.voice import (
     VoiceEngine, PRIORITY_CRITICAL, PRIORITY_LOW, PRIORITY_NORMAL,
 )
+from core.logging_setup import log_hint
 from core.paths import get_app_dir
 from core.config import get_config
 
@@ -41,7 +43,22 @@ _VOICE_PRIORITY = {
     INFO: PRIORITY_LOW,
 }
 
-EXPORT_DIR = get_app_dir("exportacoes")
+#: Pasta das imagens exportadas. None = `exportacoes/` ao lado do app; os
+#: testes apontam para um diretório temporário.
+EXPORT_DIR = None
+
+
+def export_dir() -> str:
+    """
+    Pasta das imagens, resolvida na hora de exportar.
+
+    Resolvida no import, `get_app_dir` já CRIAVA a pasta — só de importar este
+    módulo —, e não havia como um teste desviar o destino.
+    """
+    path = EXPORT_DIR or get_app_dir("exportacoes")
+    os.makedirs(path, exist_ok=True)
+    return path
+
 
 # Padrões que agora moram no config.json (core/config.py) e podem ser mudados
 # sem editar código: auto-exportar PNG a cada melhor volta, e de quantos em
@@ -87,8 +104,12 @@ class DashboardMainWindow(QMainWindow):
         self.last_track_car_signature = ""
         self._last_time_seen = ""
         self._graph_x_max = 120.0
-        self._last_exported_best = ""
+        #: Melhor volta já conhecida, para exportar só as NOVAS. None = ainda
+        #: não vimos nenhum quadro desta sessão.
+        self._last_exported_best = None
         self._last_state = None
+        self._was_connected = False
+        self._studio_win = None
 
         # --- Análise Curva a Curva ---
         self._corner_map = None          # core.corner_analysis.CornerMap
@@ -105,7 +126,7 @@ class DashboardMainWindow(QMainWindow):
         self.coach = LiveCoach()
         #: Guarda a melhor passagem de cada curva entre sessões, para o coach
         #: não recomeçar do zero no Treino 2 (core/corner_bests.py)
-        self.corner_bests = CornerBestStore(self.session_manager.library)
+        self.corner_bests = self.session_manager.corner_store
         self._coach_seed_signature = None
         self._corner_best_cache = ({}, [])
         # Como as curvas são chamadas nos recados (número, por padrão). É
@@ -137,6 +158,12 @@ class DashboardMainWindow(QMainWindow):
         # cada quadro: a conta lê o corner_bests.json do disco e a análise do
         # PB, coisa que não cabe no laço da tela.
         self._ideal_summary = None
+        #: Telemetria do ghost que posicionou as linhas de S1/S2 da última vez
+        self._sector_lines_source = None
+        #: Referência já convertida para numpy (ver `_reference_axis`)
+        self._reference_axis_source = None
+        self._reference_axis_arrays = (np.empty(0), np.empty(0))
+        self._delta_y_max = 0.0      # meia altura do eixo do gráfico de delta
         self._session_index_seen = 0
         self._laps_recorded_seen = 0
 
@@ -223,29 +250,23 @@ class DashboardMainWindow(QMainWindow):
         self.btn_live_state.clicked.connect(self.set_live_mode)
         
         # Barra de ferramentas dos gráficos: legenda | referência | Ref/Est | exportar
-        self.lbl_graph_legend = QLabel("──  volta atual        ──  referência")
+        # A referência é tracejada nos gráficos, então na legenda também
+        self.lbl_graph_legend = QLabel("── atual    - - referência")
         self.lbl_graph_legend.setFont(T.f_label(8))
         self.lbl_graph_legend.setStyleSheet(f"color: {T.TXT_UNIT};")
 
-        self.lbl_ref_est_laps = QLabel("Última: --:--.---   Ref: --:--.---   Est: --:--.---")
-        self.lbl_ref_est_laps.setFont(QFont(T.FONT_MONO, 11, QFont.Bold))
-        self.lbl_ref_est_laps.setStyleSheet(f"color: {T.TXT_LABEL};")
+        self.lbl_ref_est_laps = ReferenceTimesLabel()
 
         self.btn_export = QPushButton("EXPORTAR PNG")
         self.btn_export.setFont(T.f_title(8))
         self.btn_export.setCursor(Qt.PointingHandCursor)
-        self.btn_export.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {T.BG_INSET};
-                color: {T.TXT_LABEL};
-                border: 1px solid {T.BORDER};
-                border-radius: 0px;
-                padding: 4px 10px;
-            }}
-            QPushButton:hover {{ background-color: {T.BG_HEADER}; color: {T.TXT_VALUE}; }}
-            QPushButton:pressed {{ background-color: {T.BG_APP}; }}
-        """)
+        self.btn_export.setToolTip(self.EXPORT_TIP)
+        self.btn_export.setStyleSheet(self._export_button_qss())
         self.btn_export.clicked.connect(self.on_export_clicked)
+        # Timer filho da janela, e não singleShot: morre junto com ela
+        self._export_feedback = QTimer(self)
+        self._export_feedback.setSingleShot(True)
+        self._export_feedback.timeout.connect(self._end_export_feedback)
 
         # Liga/desliga as faixas sombreadas das curvas sobre os gráficos
         self.btn_corners = QPushButton("CURVAS")
@@ -328,7 +349,7 @@ class DashboardMainWindow(QMainWindow):
 
         # Delta Tempo
         self.plot_delta = CustomPlot("Delta Tempo", color="#FF9100", unit="s")
-        self.plot_delta.setYRange(-1.0, 1.0)
+        self._fit_delta_axis(0.0)
         self.plot_delta.setXRange(0, 120)
         self.plot_delta.setLimits(xMin=0, xMax=120, yMin=-10.0, yMax=10.0, minXRange=5, maxXRange=120)
         self.cursor_delta = pg.InfiniteLine(pos=0, angle=90, pen=cursor_pen)
@@ -672,19 +693,36 @@ class DashboardMainWindow(QMainWindow):
                 plot.setXRange(0, target, padding=0)
                 plot.setLimits(xMin=0, xMax=target, minXRange=5, maxXRange=target)
 
+    #: Degraus do eixo do delta, em segundos
+    DELTA_AXIS_STEP_S = 0.5
+
+    def _fit_delta_axis(self, max_abs: float):
+        """
+        Eixo Y do delta, simétrico e em degraus de meio segundo.
+
+        Ajustado ao milésimo ele mudava em quase todo redesenho, e cada mudança
+        refaz a grade e os rótulos. Em degraus a curva cresce num quadro parado.
+        """
+        degraus = math.ceil(max_abs / self.DELTA_AXIS_STEP_S)
+        # 20% de folga, para a curva não encostar na borda do gráfico
+        alvo = min(10.0, max(1.0, degraus * self.DELTA_AXIS_STEP_S) * 1.2)
+        if alvo != self._delta_y_max:
+            self._delta_y_max = alvo
+            self.plot_delta.setYRange(-alvo, alvo, padding=0)
+
     # -----------------------------------------------------------------------
     # Exportação de imagem (PNG)
     # -----------------------------------------------------------------------
 
     def export_analysis_image(self, auto: bool = False, lap_number: int = None, lap_time_str: str = None) -> str:
         """
-        Salva um snapshot (PNG) do dashboard completo em EXPORT_DIR.
-        Chamado manualmente pelo botão "Exportar Análise (Imagem)" ou
-        automaticamente quando AUTO_EXPORT_ON_BEST_LAP=True e uma nova
-        Melhor Volta é concluída.
-        """
-        os.makedirs(EXPORT_DIR, exist_ok=True)
+        Salva um snapshot (PNG) do dashboard completo em `export_dir()`.
+        Chamado pelo botão EXPORTAR PNG ou automaticamente quando
+        AUTO_EXPORT_ON_BEST_LAP=True e uma nova Melhor Volta é concluída.
 
+        O resultado aparece no próprio botão. Devolve o caminho do arquivo, ou
+        "" se ele não foi salvo.
+        """
         if lap_number is None:
             lap_number = getattr(self._last_state, "lap_number", 0) if self._last_state else 0
         if lap_time_str is None:
@@ -693,14 +731,58 @@ class DashboardMainWindow(QMainWindow):
         safe_time = lap_time_str.replace(":", "-").replace(".", "-")
         prefix = "BestLap" if auto else "Analise"
         filename = f"{prefix}_Volta{lap_number}_{safe_time}.png"
-        path = os.path.join(EXPORT_DIR, filename)
-
-        pixmap = self.centralWidget().grab()
-        if pixmap.save(path, "PNG"):
+        path = filename
+        try:
+            path = os.path.join(export_dir(), filename)
+            salvo = self.centralWidget().grab().save(path, "PNG")
+        except OSError as e:
+            print(f"[Export] {e}")
+            salvo = False
+        if salvo:
             print(f"[Export] Imagem da análise salva em: {path}")
         else:
             print(f"[Export] Falha ao salvar imagem em: {path}")
-        return path
+        self._show_export_feedback(salvo, path)
+        return path if salvo else ""
+
+    EXPORT_TIP = "Salva uma imagem PNG do dashboard em exportacoes/"
+    #: Quanto o botão fica mostrando o resultado. A falha fica mais: ela tem um
+    #: texto para ler na dica, e quem a causou não estava esperando por ela.
+    EXPORT_OK_MS = 2500
+    EXPORT_FAIL_MS = 8000
+
+    @staticmethod
+    def _export_button_qss(cor: str = "") -> str:
+        return f"""
+            QPushButton {{
+                background-color: {T.BG_INSET};
+                color: {cor or T.TXT_LABEL};
+                border: 1px solid {cor or T.BORDER};
+                border-radius: 0px;
+                padding: 4px 10px;
+            }}
+            QPushButton:hover {{ background-color: {T.BG_HEADER}; color: {cor or T.TXT_VALUE}; }}
+            QPushButton:pressed {{ background-color: {T.BG_APP}; }}
+        """
+
+    def _show_export_feedback(self, salvo: bool, path: str):
+        """
+        Diz no botão se a imagem saiu.
+
+        Só havia o `print`: no pythonw o clique não dava sinal nenhum, e quem
+        clicava de novo gravava por cima do mesmo arquivo sem saber.
+        """
+        self.btn_export.setText("SALVO ✓" if salvo else "FALHOU")
+        self.btn_export.setToolTip(
+            f"Salvo em {path}" if salvo
+            else f"Não foi possível salvar {path}. Detalhes em {log_hint()}")
+        T.set_style(self.btn_export, self._export_button_qss(T.OK if salvo else T.BAD))
+        self._export_feedback.start(self.EXPORT_OK_MS if salvo else self.EXPORT_FAIL_MS)
+
+    def _end_export_feedback(self):
+        # A dica com o caminho fica: é onde se descobre para onde a imagem foi
+        T.set_style(self.btn_export, self._export_button_qss())
+        self._fit_toolbar()
 
     def on_export_clicked(self):
         self.export_analysis_image(auto=False)
@@ -742,7 +824,7 @@ class DashboardMainWindow(QMainWindow):
         for i in range(len(completed) - 1, -1, -1):
             lap = completed[i]
             num = lap.get("lap_number", i + 1)
-            t_str = lap.get("lap_time_str", "--:--.---")
+            t_str = lap.get("lap_time_str") or "--:--.---"
             items.append((f"Volta {num} — {t_str}", i))
 
         # Mesma quantidade: só acerta textos e dados (o tempo da volta pode
@@ -802,29 +884,7 @@ class DashboardMainWindow(QMainWindow):
         if not times:
             return
 
-        gas_100 = [g * 100.0 for g in telemetry.get("gas", [])]
-        tc_arr = telemetry.get("tc_intervention", [])
-        gas_tc_100 = [
-            gas_100[i] if (i < len(tc_arr) and tc_arr[i] > 0.02) else float('nan')
-            for i in range(len(gas_100))
-        ]
-
-        brake_100 = [b * 100.0 for b in telemetry.get("brake", [])]
-        abs_arr = telemetry.get("abs_intervention", [])
-        brake_abs_100 = [
-            brake_100[i] if (i < len(abs_arr) and abs_arr[i] > 0.02) else float('nan')
-            for i in range(len(brake_100))
-        ]
-
-        delta_arr = self._calc_lap_delta(telemetry, self.reference_ghost())
-
-        self.curve_delta.setData(times, delta_arr)
-        self.curve_speed.setData(times, telemetry.get("speed", []))
-        self.curve_gas.setData(times, gas_100)
-        self.curve_gas_tc.setData(times, gas_tc_100)
-        self.curve_brake.setData(times, brake_100)
-        self.curve_brake_abs.setData(times, brake_abs_100)
-        self.curve_steer.setData(times, telemetry.get("steer", []))
+        self._draw_lap_curves(telemetry)
 
         max_time = max(times) if times else 120.0
         self.plot_delta.setXRange(0, max_time)
@@ -840,38 +900,78 @@ class DashboardMainWindow(QMainWindow):
         # A tabela curva a curva acompanha a volta exibida nos gráficos
         self._update_corner_analysis()
 
-    def _calc_lap_delta(self, lap_telemetry: dict, ref_ghost: dict) -> list:
-        times = lap_telemetry.get("times", [])
-        distances = lap_telemetry.get("distance", [])
-        ref_times = ref_ghost.get("telemetry", {}).get("times", [])
-        ref_distances = ref_ghost.get("telemetry", {}).get("distance", [])
+    def _draw_lap_curves(self, telemetry: dict):
+        """Desenha uma volta (a atual ou a selecionada) nos quatro gráficos."""
+        times = np.asarray(telemetry.get("times") or [], dtype=float)
 
-        if not times or not distances or not ref_times or not ref_distances:
-            return [0.0] * len(times)
+        def channel(key, scale=1.0):
+            """
+            Canal do tamanho exato de `times`; o que faltar vira lacuna.
 
-        import bisect
-        deltas = []
+            Voltas antigas não têm todos os canais, e o pyqtgraph recusa X e Y
+            de tamanhos diferentes.
+            """
+            arr = np.full(len(times), np.nan)
+            valores = (telemetry.get(key) or [])[:len(times)]
+            arr[:len(valores)] = valores
+            return arr * scale
+
+        def only_when(arr, key):
+            """Mantém o pedal só onde a eletrônica estava atuando."""
+            return np.where(np.nan_to_num(channel(key)) > 0.02, arr, np.nan)
+
+        gas, brake = channel("gas", 100.0), channel("brake", 100.0)
+        delta = self._calc_lap_delta(telemetry, self.reference_ghost())
+
+        self.plot_delta.draw_curve(self.curve_delta, times, delta)
+        self.plot_speed.draw_curve(self.curve_speed, times, channel("speed"))
+        self.plot_pedals.draw_curve(self.curve_gas, times, gas)
+        self.plot_pedals.draw_curve(self.curve_brake, times, brake)
+        self.plot_steer.draw_curve(self.curve_steer, times, channel("steer"))
+        # TC e ABS vão inteiros: são pulsos entre lacunas (NaN), e o
+        # agrupamento apagaria justamente os mais curtos
+        self.curve_gas_tc.setData(times, only_when(gas, "tc_intervention"))
+        self.curve_brake_abs.setData(times, only_when(brake, "abs_intervention"))
+        if len(delta):
+            self._fit_delta_axis(float(np.abs(delta).max()))
+
+    def _calc_lap_delta(self, lap_telemetry: dict, ref_ghost: dict) -> np.ndarray:
+        """Tempo ganho ou perdido, ponto a ponto, na mesma posição da pista."""
+        times = np.asarray(lap_telemetry.get("times") or [], dtype=float)
+        distances = np.asarray(lap_telemetry.get("distance") or [], dtype=float)
+        ref_times, ref_distances = self._reference_axis(
+            ref_ghost.get("telemetry", {}))
+
+        delta = np.zeros(len(times))
+        n = min(len(times), len(distances))
+        if not n or len(ref_times) < 2:
+            return delta
+
+        t, d = times[:n], distances[:n]
         # Fora da faixa de distância coberta pela referência não existe delta:
         # extrapolar o primeiro/último ponto do fantasma inventava dezenas de
         # segundos quando a referência era uma volta parcial.
-        ref_first, ref_last = ref_distances[0], ref_distances[-1]
-        for t, d in zip(times, distances):
-            if d <= 0 or t <= 0 or d < ref_first or d > ref_last:
-                deltas.append(0.0)
-                continue
-            idx = bisect.bisect_left(ref_distances, d)
-            if idx == 0:
-                ref_t = ref_times[0]
-            elif idx >= len(ref_distances):
-                ref_t = ref_times[-1]
-            else:
-                d0, d1 = ref_distances[idx-1], ref_distances[idx]
-                t0, t1 = ref_times[idx-1], ref_times[idx]
-                ratio = (d - d0) / (d1 - d0) if d1 != d0 else 0.0
-                ref_t = t0 + ratio * (t1 - t0)
-            deltas.append(round(t - ref_t, 3))
-        return deltas
-        
+        dentro = (d > 0) & (t > 0) & (d >= ref_distances[0]) & (d <= ref_distances[-1])
+        delta[:n] = np.where(
+            dentro, np.round(t - np.interp(d, ref_distances, ref_times), 3), 0.0)
+        return delta
+
+    def _reference_axis(self, telemetry: dict):
+        """
+        `(tempos, distâncias)` da referência em numpy.
+
+        Convertidos uma vez por referência: são sete mil pontos por canal, e o
+        delta é redesenhado 12 vezes por segundo contra a mesma volta.
+        """
+        if telemetry is not self._reference_axis_source:
+            times = telemetry.get("times") or []
+            distances = telemetry.get("distance") or []
+            n = min(len(times), len(distances))
+            self._reference_axis_source = telemetry
+            self._reference_axis_arrays = (np.asarray(times[:n], dtype=float),
+                                           np.asarray(distances[:n], dtype=float))
+        return self._reference_axis_arrays
+
     def on_scrubber_pressed(self):
         self.is_live = False
         self.btn_live_state.setText("[ ⏸ ANÁLISE ]")
@@ -935,8 +1035,16 @@ class DashboardMainWindow(QMainWindow):
             )
 
     def _update_sector_lines(self):
-        """Reposition S1/S2 vertical lines using actual sector boundaries from the selected reference ghost."""
+        """
+        Põe as linhas de S1/S2 onde a volta de referência trocou de setor.
+
+        Só trabalha quando a referência MUDA: achar as trocas percorre a volta
+        inteira, e isto é chamado a cada quadro.
+        """
         ghost = self.reference_ghost().get("telemetry", {})
+        if ghost is self._sector_lines_source:
+            return
+        self._sector_lines_source = ghost
         times = ghost.get("times", [])
         sectors = ghost.get("sector", [])
         if len(times) < 2 or len(sectors) < 2:
@@ -1513,21 +1621,22 @@ class DashboardMainWindow(QMainWindow):
         # para a fila e são ditas em sequência
         if not self.engineer.should_speak(now):
             return
+        # A mesa de som decide o volume de cada assunto — e se ele deve ser
+        # falado. Canal no zero devolve None: a voz cala, o painel de texto
+        # acima continua mostrando o recado. Isso vem ANTES da escolha: um
+        # assunto mudo que ocupasse a vaga calaria também o que vinha depois.
+        volumes = {id(a): self.voice_mix.volume_for(a.key, master=self.voice.volume)
+                   for a in advices}
+        audiveis = [a for a in advices if volumes[id(a)] is not None]
         falou = False
-        for advice in self.engineer.pick_for_voice(advices, limit=speak_limit):
-            # A mesa de som decide o volume DESTE assunto — e se ele deve ser
-            # falado. Canal no zero devolve None: a voz cala, o painel de
-            # texto acima continua mostrando o recado.
-            volume = self.voice_mix.volume_for(advice.key, master=self.voice.volume)
-            if volume is None:
-                continue
+        for advice in self.engineer.pick_for_voice(audiveis, limit=speak_limit):
             # `spoken`, não `text`: decimal com vírgula para a fala sair natural.
             # A severidade vira prioridade na fila de voz: um recado crítico
             # corta o balanço da volta em vez de esperar a vez.
             self.voice.say(advice.spoken,
                            priority=_VOICE_PRIORITY.get(advice.severity,
                                                         PRIORITY_NORMAL),
-                           ttl=advice.ttl_s, volume=volume)
+                           ttl=advice.ttl_s, volume=volumes[id(advice)])
             falou = True
         # O tempo de espera entre falas só corre quando algo foi REALMENTE
         # dito: um bloco inteiro silenciado pela mesa não pode calar o
@@ -1596,7 +1705,9 @@ class DashboardMainWindow(QMainWindow):
 
         if entry.get("pit_lap"):
             # Balanço de uma volta de saída/retorno não diz nada: ela é vinte
-            # segundos mais lenta por definição.
+            # segundos mais lenta por definição. O engenheiro só anota o nível
+            # do tanque, que é de onde a próxima volta parte.
+            self.engineer.register_fuel(getattr(state, "fuel", 0.0), pit_lap=True)
             return
 
         self._engineer_lap_report(state)
@@ -1788,7 +1899,15 @@ class DashboardMainWindow(QMainWindow):
 
     def on_telemetry_update(self, state: TelemetryState):
         if not state.is_connected:
+            # Só na transição: depois disso não há nada novo a mostrar
+            if self._was_connected:
+                self._was_connected = False
+                self.sidebar_panel.update_panel(state)
             return
+        if not self._was_connected:
+            self._was_connected = True
+            # A melhor volta que o jogo já trazia não é novidade
+            self._last_exported_best = None
 
         self._last_state = state
         # Relógio do engenheiro: base dos tempos de espera entre recados
@@ -1833,17 +1952,6 @@ class DashboardMainWindow(QMainWindow):
                 t_outer=state.tyre_temp_outer[i],
             )
 
-        # Valor ao vivo de cada canal, no canto do respectivo gráfico
-        self.plot_delta.set_live_value(f"{state.delta_time:+.2f}")
-        self.plot_speed.set_live_value(f"{state.speed_kmh:.0f}")
-        gas_pct = int(state.gas * 100)
-        brk_pct = int(state.brake * 100)
-        self.plot_pedals.set_live_value(
-            f"<span style='color:{T.CH_THROTTLE};'>{gas_pct}</span> <span style='color:#aaaaaa;'>/</span> <span style='color:{T.CH_BRAKE};'>{brk_pct}</span>",
-            is_html=True
-        )
-        self.plot_steer.set_live_value(f"{state.steer_angle:.0f}")
-
         # --- Lap time cards ---
         curr_time_str = state.current_time if state.current_time else "--:--.---"
         best_time_str = state.best_time if state.best_time else "--:--.---"
@@ -1853,12 +1961,12 @@ class DashboardMainWindow(QMainWindow):
         self.card_current.set_value(curr_time_str)
         self.card_best.set_value(best_time_str)
 
-        self._ideal_corners_frame_skip = (getattr(self, "_ideal_corners_frame_skip", 0) + 1) % 30
-        if self._ideal_corners_frame_skip == 0:
-            self._update_ideal_corners_display(state)
-
-        # Auto-exporta uma imagem sempre que uma NOVA melhor volta é registrada
-        if (AUTO_EXPORT_ON_BEST_LAP and self.auto_export_on_best
+        # Auto-exporta uma imagem sempre que uma NOVA melhor volta é registrada.
+        # O primeiro quadro só anota a que já existia: abrir o app no meio de
+        # uma sessão gravava um PNG da tela ainda vazia.
+        if self._last_exported_best is None:
+            self._last_exported_best = best_time_str
+        elif (AUTO_EXPORT_ON_BEST_LAP and self.auto_export_on_best
                 and best_time_str != "--:--.---"
                 and best_time_str != self._last_exported_best):
             self._last_exported_best = best_time_str
@@ -1881,29 +1989,18 @@ class DashboardMainWindow(QMainWindow):
         if has_valid_reference:
             self.card_delta.set_value(f"{delta_val:+.2f}s", delta_val)
         else:
-            self.card_delta.set_value("+0.00s", 0.0)
-            self.card_delta.lbl_val.setStyleSheet("color: #888888; font-weight: bold;")
+            self.card_delta.set_value("+0.00s", 0.0, color="#888888")
         
         # Reference & Estimated lap
         best_ms = self._parse_time_ms(ref_lap_str)
-        last_lap = state.last_time if getattr(state, 'last_time', None) else "--:--.---"
-        
-        if has_valid_reference and best_ms > 0:
+        last_lap = getattr(state, 'last_time', None) or ""
+
+        if has_valid_reference:
             est_ms = best_ms + int(delta_val * 1000)
-            last_str = f"Última: {last_lap}"
-            ref_str = f"Ref: {ref_lap_str}"
-            est_str = f"Est: {self._format_ms(max(0, est_ms))}"
-            self.lbl_ref_est_laps.setText(f"<div style='text-align: right;'>"
-                                          f"<span style='color: #aaaaaa;'>{last_str}</span>&nbsp;&nbsp;&nbsp;&nbsp;"
-                                          f"<span style='color: #eedd82;'>{ref_str}</span>&nbsp;&nbsp;&nbsp;&nbsp;"
-                                          f"<span style='color: #aaaaaa;'>{est_str}</span>"
-                                          f"</div>")
+            self.lbl_ref_est_laps.set_times(
+                last_lap, ref_lap_str, self._format_ms(max(0, est_ms)))
         else:
-            self.lbl_ref_est_laps.setText(f"<div style='text-align: right;'>"
-                                          f"<span style='color: #aaaaaa;'>Última: {last_lap}</span>&nbsp;&nbsp;&nbsp;&nbsp;"
-                                          f"<span style='color: #888888;'>Ref: --:--.---</span>&nbsp;&nbsp;&nbsp;&nbsp;"
-                                          f"<span style='color: #888888;'>Est: --:--.---</span>"
-                                          f"</div>")
+            self.lbl_ref_est_laps.set_times(last_lap, "", "")
         
         # --- Sectors ---
         # Garantindo gatilho seguro usando os tempos salvos pelo session_manager
@@ -1964,8 +2061,23 @@ class DashboardMainWindow(QMainWindow):
             self.update_lap_selector_items()
             # Pista nova: recarrega/redetecta o mapeamento de curvas
             self._refresh_corner_map()
+            # Trocar de pista ou carro abriu uma sessão (auto_load_ghosts). A
+            # limpeza vem agora, com as curvas novas já na mão: feita depois,
+            # ela apagava a tabela e o aprendizado que as linhas abaixo põem.
+            self._sync_session(state)
             self._seed_coach_from_history()
             self._update_corner_analysis()
+            # Só agora há curvas e melhores passagens desta pista para somar
+            self._update_ideal_corners_display(state)
+
+        # --- Sessão nova dentro do mesmo fim de semana ---------------------
+        # Treino 1 -> Treino 2 -> classificação -> corrida, sem fechar o jogo.
+        # O SessionManager já separou as voltas no catálogo; aqui a TELA
+        # precisa acompanhar, senão o histórico continua mostrando a sessão
+        # anterior e a tabela de voltas nunca mais bate com a realidade. Antes
+        # do engenheiro: ele não pode julgar a sessão nova com a memória da
+        # anterior nem por um quadro.
+        self._sync_session(state)
 
         # --- Track position progress bar ---
         track_pos = getattr(state, 'track_position', 0.0)
@@ -1981,6 +2093,8 @@ class DashboardMainWindow(QMainWindow):
         curr = self.session_manager.current_lap_data
         self._graph_frame_skip = ((getattr(self, "_graph_frame_skip", 0) + 1)
                                   % self.graph_every_n_frames)
+        if self._graph_frame_skip == 0:
+            self._update_plot_headers(state)
         if len(curr["times"]) > 0 and self._graph_frame_skip == 0:
             if self.is_live:
                 current_time_sec = curr["times"][-1]
@@ -1999,34 +2113,10 @@ class DashboardMainWindow(QMainWindow):
                     )
 
             # --- Graph data ---
-            live_delta = []
             if self.is_live:
-                gas_100 = [g * 100.0 for g in curr["gas"]]
-                tc_arr = curr.get("tc_intervention", [])
-                gas_tc_100 = [
-                    gas_100[i] if (i < len(tc_arr) and tc_arr[i] > 0.02) else float('nan')
-                    for i in range(len(gas_100))
-                ]
-
-                brake_100 = [b * 100.0 for b in curr["brake"]]
-                abs_arr = curr.get("abs_intervention", [])
-                brake_abs_100 = [
-                    brake_100[i] if (i < len(abs_arr) and abs_arr[i] > 0.02) else float('nan')
-                    for i in range(len(brake_100))
-                ]
-
-                # Recalcula o delta ao vivo usando interpolação por distância
-                # (igual ao render_selected_lap) para garantir que o gráfico
-                # funciona independentemente do momento em que o ghost foi carregado.
-                live_delta = self._calc_lap_delta(curr, self.reference_ghost())
-
-                self.curve_delta.setData(curr["times"], live_delta)
-                self.curve_speed.setData(curr["times"], curr["speed"])
-                self.curve_gas.setData(curr["times"], gas_100)
-                self.curve_gas_tc.setData(curr["times"], gas_tc_100)
-                self.curve_brake.setData(curr["times"], brake_100)
-                self.curve_brake_abs.setData(curr["times"], brake_abs_100)
-                self.curve_steer.setData(curr["times"], curr.get("steer", []))
+                # O delta é refeito por distância a cada redesenho: assim ele
+                # vale mesmo que a referência tenha sido trocada no meio da volta
+                self._draw_lap_curves(curr)
 
                 # As faixas de curva acompanham a volta em andamento. Sem
                 # isto elas ficavam onde a volta ANTERIOR as havia deixado,
@@ -2047,20 +2137,12 @@ class DashboardMainWindow(QMainWindow):
                     step = 20
                 else:
                     step = 50
-                import math
                 rounded_y = math.ceil(target_y / step) * step
                 if rounded_y != self._speed_y_max:
                     self._speed_y_max = rounded_y
                     self.plot_speed.setYRange(0, self._speed_y_max, padding=0)
                     self.plot_speed.setLimits(yMin=0, yMax=max(self._speed_y_max + 50, 350))
 
-            # Escala Y dinâmica para Delta
-            delta_arr = live_delta if self.is_live else curr.get("delta", [])
-            if delta_arr:
-                max_d = max([abs(d) for d in delta_arr] + [1.0])
-                target_d = max_d * 1.2
-                self.plot_delta.setYRange(-target_d, target_d, padding=0)
-            
         # --- Engenheiro ao vivo -------------------------------------------
         # A 60 Hz não faz sentido: os avisos têm tempo de espera de segundos.
         # ~4 Hz já pega qualquer travamento de roda ou corte de TC.
@@ -2075,18 +2157,30 @@ class DashboardMainWindow(QMainWindow):
                           "o dashboard continua normalmente:")
                     traceback.print_exc()
 
-        # --- Sessão nova dentro do mesmo fim de semana ---------------------
-        # Treino 1 -> Treino 2 -> classificação -> corrida, sem fechar o jogo.
-        # O SessionManager já separou as voltas no catálogo; aqui a TELA
-        # precisa acompanhar, senão o histórico continua mostrando a sessão
-        # anterior e a tabela de voltas nunca mais bate com a realidade.
+        # --- Update Lap History dynamically by Lap ID ---
+        self._update_live_lap_history(state)
+        
+    def _update_plot_headers(self, state: TelemetryState):
+        """
+        Valor ao vivo de cada canal, no canto do respectivo gráfico.
+
+        No mesmo ritmo das curvas, não a 60 Hz: o rótulo fica POR CIMA do
+        gráfico, então trocar o número obriga o Qt a repintar as curvas que
+        estão atrás dele. Era a metade do custo de desenho da janela.
+        """
+        self.plot_delta.set_live_value(f"{state.delta_time:+.2f}")
+        self.plot_speed.set_live_value(f"{state.speed_kmh:.0f}")
+        self.plot_pedals.set_live_channels(
+            (int(state.gas * 100), int(state.brake * 100)),
+            (T.CH_THROTTLE, T.CH_BRAKE))
+        self.plot_steer.set_live_value(f"{state.steer_angle:.0f}")
+
+    def _sync_session(self, state: TelemetryState):
+        """Se o SessionManager abriu uma sessão, a tela e o engenheiro acompanham."""
         if self.session_manager.session_index != self._session_index_seen:
             self._session_index_seen = self.session_manager.session_index
             self._on_new_session(state)
 
-        # --- Update Lap History dynamically by Lap ID ---
-        self._update_live_lap_history(state)
-        
     def _on_new_session(self, state: TelemetryState):
         """
         Zera o que é DA SESSÃO e preserva o que é do fim de semana.
@@ -2106,7 +2200,7 @@ class DashboardMainWindow(QMainWindow):
         self._last_historic_count = -1
         self._last_scrolled_lap = -1
         self._session_max_speed = 0.0
-        self._last_exported_best = ""
+        self._last_exported_best = None
 
         self.engineer.reset()
         # O coach recomeça a observar o piloto de hoje, mas NÃO esquece as
@@ -2126,6 +2220,10 @@ class DashboardMainWindow(QMainWindow):
         self.set_live_mode()
         self.update_lap_selector_items()
         self.refresh_reference_choices()
+
+    #: Setor sem tempo no histórico. Tem a largura de um setor de verdade
+    #: ("29.853"); com o traço de uma volta inteira a coluna roubava espaço.
+    SEM_SETOR = "--.---"
 
     def _update_live_lap_history(self, state: TelemetryState):
         from PyQt5.QtWidgets import QTableWidgetItem
@@ -2161,7 +2259,8 @@ class DashboardMainWindow(QMainWindow):
             num_item.setTextAlignment(Qt.AlignCenter)
             self.lap_history_table.setItem(row_idx, 0, num_item)
             for col in range(1, 6):
-                ph = QTableWidgetItem("--:--.---" if col < 5 else "")
+                ph = QTableWidgetItem(self.SEM_SETOR if col < 4 else
+                                      "--:--.---" if col == 4 else "")
                 ph.setTextAlignment(Qt.AlignCenter)
                 self.lap_history_table.setItem(row_idx, col, ph)
             self._lap_row_map[lap_num] = row_idx
@@ -2202,10 +2301,11 @@ class DashboardMainWindow(QMainWindow):
                 if lap_num <= 0:
                     continue
                 row_idx, _ = ensure_row(lap_num)
-                set_cell(row_idx, 1, lap_data.get("s1", "--:--.---"))
-                set_cell(row_idx, 2, lap_data.get("s2", "--:--.---"))
-                set_cell(row_idx, 3, lap_data.get("s3", "--:--.---"))
-                total_str = lap_data.get("total_time", "--:--.---")
+                set_cell(row_idx, 1, lap_data.get("s1") or self.SEM_SETOR)
+                set_cell(row_idx, 2, lap_data.get("s2") or self.SEM_SETOR)
+                set_cell(row_idx, 3, lap_data.get("s3") or self.SEM_SETOR)
+                # Volta abandonada não tem tempo: mostra traço, não célula vazia
+                total_str = lap_data.get("total_time") or "--:--.---"
                 set_cell(row_idx, 4, total_str)
 
                 # Volta suja (corte de pista ou penalidade): fica marcada e
@@ -2236,7 +2336,7 @@ class DashboardMainWindow(QMainWindow):
                     lap_ms = self._parse_time_ms(total_str)
                     if lap_ms > 0:
                         delta_ms = lap_ms - best_time_ms
-                        delta_str = "BEST" if delta_ms == 0 else f"+{delta_ms/1000.0:.3f}s"
+                        delta_str = "BEST" if delta_ms == 0 else f"+{delta_ms/1000.0:.3f}"
                         set_cell(row_idx, 5, delta_str)
 
             prev_best = self.lap_history_table._best_row
@@ -2330,7 +2430,7 @@ class DashboardMainWindow(QMainWindow):
                  if self.reference_shows_ghost() else {})
 
         if ghost and len(ghost.get("times", [])) > 0:
-            x_data = ghost.get("times", [])
+            x_data = np.asarray(ghost.get("times", []), dtype=float)
             n = len(x_data)
 
             def channel(key, scale=1.0):
@@ -2342,17 +2442,16 @@ class DashboardMainWindow(QMainWindow):
                 X e Y do mesmo tamanho, então completamos com zeros ou
                 truncamos em vez de deixar estourar.
                 """
-                arr = ghost.get(key) or []
-                arr = [v * scale for v in arr[:n]]
-                if len(arr) < n:
-                    arr += [0.0] * (n - len(arr))
-                return arr
+                arr = np.zeros(n)
+                valores = (ghost.get(key) or [])[:n]
+                arr[:len(valores)] = valores
+                return arr * scale
 
-            self.curve_ghost_delta.setData(x_data, [0.0] * n)
-            self.curve_ghost_speed.setData(x_data, channel("speed"))
-            self.curve_ghost_gas.setData(x_data, channel("gas", 100.0))
-            self.curve_ghost_brake.setData(x_data, channel("brake", 100.0))
-            self.curve_ghost_steer.setData(x_data, channel("steer"))
+            self.plot_delta.draw_curve(self.curve_ghost_delta, x_data, np.zeros(n))
+            self.plot_speed.draw_curve(self.curve_ghost_speed, x_data, channel("speed"))
+            self.plot_pedals.draw_curve(self.curve_ghost_gas, x_data, channel("gas", 100.0))
+            self.plot_pedals.draw_curve(self.curve_ghost_brake, x_data, channel("brake", 100.0))
+            self.plot_steer.draw_curve(self.curve_ghost_steer, x_data, channel("steer"))
 
             self.sidebar_panel.track_map_card.map_widget.set_data(
                 ghost.get("car_x", []), ghost.get("car_z", []),
@@ -2371,21 +2470,48 @@ class DashboardMainWindow(QMainWindow):
 
     def closeEvent(self, event):
         print("Parando Thread de Telemetria...")
+        self._export_feedback.stop()
+        if self._studio_win is not None:
+            self._studio_win.close()
         self.engine.stop()
         self.voice.stop()
+        self.session_manager.flush_ideal_lap()
         event.accept()
+
+    #: Largura da janela a partir da qual a barra dos gráficos cabe inteira
+    FULL_TOOLBAR_WIDTH = 1700
+
+    def _fit_toolbar(self):
+        """
+        Em janela estreita, tira da barra o que é dispensável.
+
+        O Qt espremia tudo por igual, e os seletores mostravam só "Vo" e
+        "Autom". Some a legenda e os dois botões ficam com o nome curto (o
+        completo está na dica de cada um).
+        """
+        cabe = self.width() >= self.FULL_TOOLBAR_WIDTH
+        self.lbl_graph_legend.setVisible(cabe)
+        if not self._export_feedback.isActive():
+            self.btn_export.setText("EXPORTAR PNG" if cabe else "PNG")
+        self.btn_open_studio.setText("TELEMETRIA (PÓS)" if cabe else "PÓS")
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        # Recalcula as proporções dos gráficos no splitter (25% cada)
-        if hasattr(self, 'plot_splitter'):
-            total_h = self.plot_splitter.height()
-            part = total_h // 4
-            self.plot_splitter.setSizes([part, part, part, total_h - (part * 3)])
+        # Os gráficos NÃO são redistribuídos aqui: o QSplitter já escala todos
+        # na mesma proporção, e forçar 25% para cada desfazia o ajuste que o
+        # piloto tinha arrastado a cada mudança de tamanho da janela.
+        self._fit_toolbar()
 
     def on_open_studio_clicked(self):
         """Abre a tela de telemetria ponto a ponto estilo MoTeC (ApexView_POS.pyw)."""
-        from ui.telemetry_studio import TelemetryStudioWindow
-        self._studio_win = TelemetryStudioWindow(self.session_manager.library)
+        if self._studio_win is None:
+            from ui.telemetry_studio import TelemetryStudioWindow
+            self._studio_win = TelemetryStudioWindow(self.session_manager.library)
+        else:
+            # Janela nova a cada clique largava a anterior viva, com o replay
+            # rodando. A mesma volta à frente, com as voltas feitas desde então.
+            self._studio_win.reload_catalog()
         self._studio_win.show()
+        self._studio_win.raise_()
+        self._studio_win.activateWindow()
 

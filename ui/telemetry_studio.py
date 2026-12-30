@@ -14,19 +14,20 @@ import bisect
 import math
 import os
 import sys
+import time
 from typing import Dict, List, Optional, Tuple
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QSplitter, QPushButton, QTreeWidget, QTreeWidgetItem, QFileDialog,
-    QAbstractItemView, QComboBox, QMenu, QDialog, QTextEdit, QProgressBar,
-    QSlider, QTableWidget, QTableWidgetItem, QHeaderView, QFrame, QCheckBox,
-    QButtonGroup, QRadioButton, QShortcut, QTabWidget, QLineEdit,
+    QAbstractItemView, QComboBox, QMenu, QProgressBar,
+    QSlider, QTableWidget, QTableWidgetItem, QHeaderView, QFrame,
+    QShortcut, QTabWidget, QLineEdit,
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QPointF, QRectF, QLineF
 from PyQt5.QtGui import (
     QColor, QPainter, QPen, QBrush, QFont, QKeySequence, QLinearGradient,
-    QPainterPath, QPolygonF, QPixmap,
+    QPainterPath, QPixmap,
 )
 import pyqtgraph as pg
 import numpy as np
@@ -36,7 +37,11 @@ from core.lap_library import (LapLibrary, LapRecord, RetentionPolicy,
                               suggest_apex_filename)
 from core import corner_analysis as ca
 from core import sector_analysis as sa
+from core.corner_bests import CornerBestStore
+from core.logging_setup import log_hint
+from core.models import format_gear, raw_gear_to_display
 from ui import theme as T
+from ui.lap_report_dialog import LapReportDialog
 
 
 # ---------------------------------------------------------------------------
@@ -51,6 +56,18 @@ COLOR_BRAKE_SOFT = "#ff9100"    # Laranja / Trail braking suave (5% a 25%)
 COLOR_COAST      = "#607d8b"    # Cinza azulado neutro (sem pé no freio nem no acelerador)
 COLOR_GAS_FULL   = "#00e676"    # Verde vibrante (acelerador pleno 100%)
 COLOR_GAS_PART   = "#00b0ff"    # Azul claro (retomada parcial)
+
+#: Cor de cada marcha no mapa, pela marcha que o piloto conhece (1 = 1ª).
+#: Ré, neutro e volta sem o canal ficam no cinza de COLOR_COAST.
+GEAR_COLORS = {
+    1: "#e040fb", 2: "#2979ff", 3: "#00e5ff", 4: "#00e676",
+    5: "#ffea00", 6: "#ff9100", 7: "#ff1744", 8: "#ffffff",
+}
+
+
+#: Limites do zoom do mapa, em múltiplos da escala em que a pista inteira cabe.
+MIN_ZOOM = 0.25
+MAX_ZOOM = 60.0
 
 
 def _clamp(val: float, low: float, high: float) -> float:
@@ -535,9 +552,8 @@ class PointInspectorWidget(QFrame):
             self.lbl_pedal_hint.setText("Transição / Coasting")
             self.lbl_pedal_hint.setStyleSheet(f"color: {T.TXT_UNIT};")
 
-        gear = data.get("gear", 0)
-        gear_str = "R" if gear == -1 else ("N" if gear == 0 else f"{gear}ª")
-        self.lbl_gear.setText(gear_str)
+        # A volta guarda a marcha como o jogo a numera (2 = 1ª)
+        self.lbl_gear.setText(format_gear(data.get("gear")))
         rpm = data.get("rpm", 0)
         self.lbl_rpm.setText(f"{rpm} RPM")
 
@@ -567,10 +583,10 @@ class TrackMapProWidget(QWidget):
       - Renderização com Antialiasing de alta velocidade
       - Modos de visualização de Heatmap (Frenagem/Aceleração, Velocidade, Marcha, Delta)
       - Marcadores no traçado: Início de Frenagem (🔴 km/h), Ápice (🟡 V_min), Retomada (🟢)
-      - Snap com mouse: passar o mouse ou clicar atrai para o ponto exato da volta
+      - Snap com mouse: clicar (ou arrastar com o botão esquerdo) atrai para o ponto exato da volta
       - Cursor do carro animado com direção/orientação
       - Carro fantasma (ghost car) para comparação direta de onde cada um freou
-      - Zoom e Pan com botões ou roda do mouse
+      - Zoom com a roda, pan arrastando com o botão direito ou o do meio
     """
 
     sig_point_selected = pyqtSignal(int)
@@ -616,9 +632,22 @@ class TrackMapProWidget(QWidget):
         self._dragging = False
         self._drag_start = QPointF()
 
-        # Cache de caminhos para desenho ultra-rápido (60 FPS)
-        self._cached_segments: List[Tuple[QPainterPath, QColor, float]] = []
-        self._cached_ref_path: Optional[QPainterPath] = None
+        #: Escala em que a pista inteira cabe; o zoom é limitado em torno dela
+        self._fit_scale: float = 0.0
+        #: O piloto mexeu na câmera: redimensionar a janela não a desfaz
+        self._view_moved = False
+
+        # Traçado pronto para desenhar. É refeito só quando alguém o usa: abrir
+        # uma volta troca dados, setores e referência em sequência, e cada
+        # troca refazia o traçado inteiro à toa.
+        self._segments: List[Tuple[QPainterPath, QColor, float]] = []
+        self._ref_path: Optional[QPainterPath] = None
+        self._visuals_dirty = True
+        #: Tudo que não se mexe no replay, já desenhado. Os 40 quadros por
+        #: segundo só colam esta imagem e pintam os carros por cima.
+        self._static_layer: Optional[QPixmap] = None
+        self._static_key: Optional[tuple] = None
+        self._visuals_version = 0
         self._bounds = QRectF(0, 0, 100, 100)
 
     # -- Carregamento de dados ----------------------------------------------
@@ -668,8 +697,7 @@ class TrackMapProWidget(QWidget):
 
     def set_sector_analysis(self, analysis: Optional[sa.LapSectorAnalysis]):
         self.sector_analysis = analysis
-        if self.color_mode == "micro_sectors":
-            self.rebuild_visuals()
+        self.rebuild_visuals()
         self.update()
 
     def set_show_sector_gates(self, show: bool):
@@ -705,8 +733,26 @@ class TrackMapProWidget(QWidget):
                               (max_z - min_z) + 2 * pad_z)
 
     def rebuild_visuals(self):
-        self._cached_segments = []
-        self._cached_ref_path = None
+        """Marca traçado e camada estática para refazer no próximo uso."""
+        self._visuals_dirty = True
+        self._visuals_version += 1
+
+    @property
+    def _cached_segments(self) -> List[Tuple[QPainterPath, QColor, float]]:
+        self._ensure_visuals()
+        return self._segments
+
+    @property
+    def _cached_ref_path(self) -> Optional[QPainterPath]:
+        self._ensure_visuals()
+        return self._ref_path
+
+    def _ensure_visuals(self):
+        if not self._visuals_dirty:
+            return
+        self._visuals_dirty = False
+        self._segments = []
+        self._ref_path = None
 
         if self.total_points < 2:
             return
@@ -717,13 +763,13 @@ class TrackMapProWidget(QWidget):
             ref_path.moveTo(float(self.ref_cx[0]), float(self.ref_cz[0]))
             for i in range(1, len(self.ref_cx)):
                 ref_path.lineTo(float(self.ref_cx[i]), float(self.ref_cz[i]))
-            self._cached_ref_path = ref_path
+            self._ref_path = ref_path
 
         # 2. Segmentos da volta principal
         brakes = self.telemetry.get("brake") or [0.0] * self.total_points
         gases = self.telemetry.get("gas") or [0.0] * self.total_points
         speeds = self.telemetry.get("speed") or [100.0] * self.total_points
-        gears = self.telemetry.get("gear") or [3] * self.total_points
+        gears = self.telemetry.get("gear") or []
         deltas = self.telemetry.get("delta") or [0.0] * self.total_points
         distances = self.telemetry.get("distance") or [0.0] * self.total_points
 
@@ -770,12 +816,8 @@ class TrackMapProWidget(QWidget):
                 width = 3.0
 
             elif self.color_mode == "gear":
-                g = int(gears[i]) if i < len(gears) else 3
-                gear_colors = {
-                    1: "#e040fb", 2: "#2979ff", 3: "#00e5ff",
-                    4: "#00e676", 5: "#ffea00", 6: "#ff9100", 7: "#ff1744"
-                }
-                seg_color = QColor(gear_colors.get(g, "#00e5ff"))
+                g = raw_gear_to_display(gears[i]) if i < len(gears) else None
+                seg_color = QColor(GEAR_COLORS.get(g, COLOR_COAST))
                 width = 3.0
 
             elif self.color_mode == "delta":
@@ -812,7 +854,7 @@ class TrackMapProWidget(QWidget):
             elif current_color == seg_color and current_width == width:
                 current_path.lineTo(p1)
             else:
-                self._cached_segments.append((current_path, current_color, current_width))
+                self._segments.append((current_path, current_color, current_width))
                 current_path = QPainterPath()
                 current_path.moveTo(p0)
                 current_path.lineTo(p1)
@@ -820,7 +862,7 @@ class TrackMapProWidget(QWidget):
                 current_width = width
 
         if current_path is not None and current_color is not None:
-            self._cached_segments.append((current_path, current_color, current_width))
+            self._segments.append((current_path, current_color, current_width))
 
     # -- Câmera e Transformação de Coordenadas ------------------------------
 
@@ -833,6 +875,8 @@ class TrackMapProWidget(QWidget):
         scale_x = w / self._bounds.width()
         scale_y = h / self._bounds.height()
         self.scale = min(scale_x, scale_y) * 0.90
+        self._fit_scale = self.scale
+        self._view_moved = False
 
         center_x = self._bounds.center().x()
         center_y = self._bounds.center().y()
@@ -857,7 +901,14 @@ class TrackMapProWidget(QWidget):
         m_pos = event.pos()
         wx, wz = self.screen_to_world(m_pos.x(), m_pos.y())
 
-        self.scale *= factor
+        # Sem limite, alguns giros da roda levavam a escala a zero (divisão por
+        # zero em screen_to_world) ou a um zoom sem nenhum ponto na tela.
+        base = self._fit_scale or self.scale
+        nova = _clamp(self.scale * factor, base * MIN_ZOOM, base * MAX_ZOOM)
+        if nova == self.scale:
+            return
+        self.scale = nova
+        self._view_moved = True
         self.offset_x = m_pos.x() - wx * self.scale
         self.offset_y = m_pos.y() + wz * self.scale
         self.update()
@@ -875,6 +926,7 @@ class TrackMapProWidget(QWidget):
             self._drag_start = event.pos()
             self.offset_x += delta.x()
             self.offset_y += delta.y()
+            self._view_moved = True
             self.update()
         elif event.buttons() & Qt.LeftButton:
             self._snap_to_mouse(event.pos())
@@ -885,7 +937,7 @@ class TrackMapProWidget(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.scale == 1.0:
+        if not self._view_moved:
             self.reset_view()
 
     def _snap_to_mouse(self, mouse_pos: QPointF):
@@ -920,6 +972,50 @@ class TrackMapProWidget(QWidget):
                              "Nenhuma telemetria carregada.\nSelecione uma volta à esquerda.")
             return
 
+        painter.drawPixmap(0, 0, self._render_static_layer())
+
+        # Marcador do Ghost da Referência
+        if len(self.ref_cx) > 0 and self.ref_selected_index < len(self.ref_cx):
+            ref_pt = self.world_to_screen(float(self.ref_cx[self.ref_selected_index]),
+                                          float(self.ref_cz[self.ref_selected_index]))
+            self._draw_car_dot(painter, ref_pt, QColor(LAP_COLOR_REF), "REF", radius=6)
+
+        # Marcador do Carro Principal
+        if 0 <= self.selected_index < self.total_points:
+            car_pt = self.world_to_screen(float(self.cx[self.selected_index]),
+                                          float(self.cz[self.selected_index]))
+
+            next_idx = min(self.total_points - 1, self.selected_index + 1)
+            prev_idx = max(0, self.selected_index - 1)
+            dx = float(self.cx[next_idx] - self.cx[prev_idx])
+            dz = float(self.cz[next_idx] - self.cz[prev_idx])
+            heading = math.atan2(-dz, dx) if (dx != 0 or dz != 0) else 0.0
+
+            self._draw_car_dot(painter, car_pt, QColor(LAP_COLOR_MAIN), "VOCÊ",
+                               radius=8, heading=heading, show_heading=True)
+
+    def _render_static_layer(self) -> QPixmap:
+        """Traçado, referência, portais, marcadores e legenda numa imagem só."""
+        dpr = self.devicePixelRatioF()
+        key = (self.width(), self.height(), dpr, self.scale, self.offset_x,
+               self.offset_y, self.show_sector_gates, self.show_markers,
+               self.show_corner_labels, self._visuals_version)
+        if self._static_layer is not None and key == self._static_key:
+            return self._static_layer
+
+        layer = QPixmap(max(1, round(self.width() * dpr)),
+                        max(1, round(self.height() * dpr)))
+        layer.setDevicePixelRatio(dpr)
+        layer.fill(Qt.transparent)
+        painter = QPainter(layer)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.TextAntialiasing)
+        self._paint_static(painter)
+        painter.end()
+        self._static_layer, self._static_key = layer, key
+        return layer
+
+    def _paint_static(self, painter: QPainter):
         painter.save()
         painter.translate(self.offset_x, self.offset_y)
         painter.scale(self.scale, -self.scale)
@@ -951,27 +1047,7 @@ class TrackMapProWidget(QWidget):
         if self.show_markers:
             self._draw_markers(painter)
 
-        # 4. Marcador do Ghost da Referência
-        if len(self.ref_cx) > 0 and self.ref_selected_index < len(self.ref_cx):
-            ref_pt = self.world_to_screen(float(self.ref_cx[self.ref_selected_index]),
-                                          float(self.ref_cz[self.ref_selected_index]))
-            self._draw_car_dot(painter, ref_pt, QColor(LAP_COLOR_REF), "REF", radius=6)
-
-        # 5. Marcador do Carro Principal
-        if 0 <= self.selected_index < self.total_points:
-            car_pt = self.world_to_screen(float(self.cx[self.selected_index]),
-                                          float(self.cz[self.selected_index]))
-
-            next_idx = min(self.total_points - 1, self.selected_index + 1)
-            prev_idx = max(0, self.selected_index - 1)
-            dx = float(self.cx[next_idx] - self.cx[prev_idx])
-            dz = float(self.cz[next_idx] - self.cz[prev_idx])
-            heading = math.atan2(-dz, dx) if (dx != 0 or dz != 0) else 0.0
-
-            self._draw_car_dot(painter, car_pt, QColor(LAP_COLOR_MAIN), "VOCÊ",
-                               radius=8, heading=heading, show_heading=True)
-
-        # 6. Legenda
+        # 5. Legenda
         self._draw_overlay_legend(painter)
 
     def _draw_car_dot(self, painter: QPainter, pt: QPointF, color: QColor, label: str,
@@ -1059,11 +1135,11 @@ class TrackMapProWidget(QWidget):
         if len(distances) != self.total_points:
             return
 
-        gates = [
-            (0.0, "L/C 🏁", QColor("#ffffff")),
-            (self.sector_analysis.sectors[0].end_m, "S1 🏁", QColor("#00e5ff")),
-            (self.sector_analysis.sectors[1].end_m, "S2 🏁", QColor("#ffd600")),
-        ]
+        gates = [(0.0, "L/C 🏁", QColor("#ffffff"))]
+        sectors = self.sector_analysis.sectors
+        if len(sectors) >= 2:
+            gates.append((sectors[0].end_m, "S1 🏁", QColor("#00e5ff")))
+            gates.append((sectors[1].end_m, "S2 🏁", QColor("#ffd600")))
 
         painter.setFont(QFont(T.FONT_UI, 8, QFont.Bold))
 
@@ -1119,7 +1195,7 @@ class TrackMapProWidget(QWidget):
         modes_info = {
             "brake_throttle": "Modo: Frenagem (Vermelho) & Acelerador (Verde)",
             "speed": "Modo: Heatmap de Velocidade (Azul = Lento, Vermelho = Rápido)",
-            "gear": "Modo: Marchas (1ª a 7ª)",
+            "gear": "Modo: Marchas (1ª a 8ª)",
             "delta": "Modo: Delta vs Referência (Verde = Ganhando, Vermelho = Perdendo)",
             "micro_sectors": "Modo: Micro-setores F1 (Roxo = Recorde, Verde = Ganho, Amarelo = Perda, Ciano = Neutro)",
             "single": "Modo: Traçado Limpo",
@@ -1130,12 +1206,16 @@ class TrackMapProWidget(QWidget):
 
         painter.setFont(QFont(T.FONT_UI, 7))
         painter.setPen(QColor(T.TXT_UNIT))
-        painter.drawText(12, 34, "💡 Dica: Clique ou passe o mouse em qualquer parte do traçado para inspecionar.")
+        painter.drawText(12, 34, "💡 Clique ou arraste no traçado para inspecionar · botão direito move · roda dá zoom")
 
 
 # ---------------------------------------------------------------------------
 # Controlador de Reprodução (Replay Scrubber)
 # ---------------------------------------------------------------------------
+#: Maior avanço de um tique do replay, em segundos.
+MAX_REPLAY_STEP_S = 0.25
+
+
 class PlaybackController(QFrame):
     """
     Controla a reprodução ponto a ponto da volta (Play, Pause, Scrubbing, Velocidade).
@@ -1157,6 +1237,13 @@ class PlaybackController(QFrame):
         self.speed_factor = 1.0
         self.total_points = 100
         self.current_index = 0
+        #: Cronômetro da volta em cada ponto (vazio = pontos a 60 Hz)
+        self._times: List[float] = []
+        #: Onde o replay está, em segundos de VOLTA. É daqui que o ponto sai:
+        #: somar pontos inteiros a cada tique fazia 0.25x, 0.5x e 1.0x andarem
+        #: iguais, porque os três arredondavam para um ponto por tique.
+        self._clock = 0.0
+        self._last_tick = 0.0
 
         self._timer = QTimer(self)
         self._timer.setInterval(25)
@@ -1196,7 +1283,8 @@ class PlaybackController(QFrame):
                 border: 1px solid #000000;
             }}
         """)
-        self.slider.sliderMoved.connect(self._on_slider_moved)
+        # Só valueChanged: arrastar também o emite, e ligado junto com
+        # sliderMoved cada passo do arraste redesenhava a tela duas vezes.
         self.slider.valueChanged.connect(self._on_slider_value_changed)
         layout.addWidget(self.slider, 1)
 
@@ -1225,14 +1313,38 @@ class PlaybackController(QFrame):
         """)
         layout.addWidget(self.combo_speed)
 
-    def set_total_points(self, n: int):
+    def set_total_points(self, n: int, times: Optional[List[float]] = None):
+        """
+        Volta nova no replay. Com `times`, 1.0x é o tempo real da volta, seja
+        qual for a taxa em que ela foi gravada.
+        """
         self.total_points = max(1, n)
+        times = list(times or [])[:self.total_points]
+        crescente = all(b >= a for a, b in zip(times, times[1:]))
+        self._times = (times if len(times) == self.total_points and crescente
+                       and times[-1] > times[0] else [])
         self.slider.blockSignals(True)
         self.slider.setRange(0, self.total_points - 1)
         self.slider.blockSignals(False)
+        self._clock = self._time_at(0)
         self.update_display(0)
 
+    def _time_at(self, index: int) -> float:
+        if self._times:
+            return self._times[max(0, min(index, len(self._times) - 1))]
+        return index / 60.0
+
+    def _index_at(self, clock: float) -> int:
+        if self._times:
+            return max(0, bisect.bisect_right(self._times, clock) - 1)
+        # A folga evita que 3/60 volte como 2 pelo arredondamento do float
+        return int(clock * 60.0 + 1e-6)
+
     def update_display(self, index: int):
+        if index != self.current_index:
+            # Alguém pulou para outro ponto (mapa, gráfico, barra): o relógio
+            # vai junto. No avanço normal o ponto é o mesmo e a fração fica.
+            self._clock = self._time_at(index)
         self.current_index = index
         self.slider.blockSignals(True)
         self.slider.setValue(index)
@@ -1250,6 +1362,7 @@ class PlaybackController(QFrame):
                 }}
                 QPushButton:hover {{ background-color: #ff5252; }}
             """)
+            self._last_tick = time.perf_counter()
             self._timer.start()
         else:
             self.btn_play.setText("▶ REPLAY")
@@ -1270,22 +1383,29 @@ class PlaybackController(QFrame):
     def _on_speed_changed(self):
         self.speed_factor = float(self.combo_speed.currentData())
 
-    def _on_slider_moved(self, val):
-        self.current_index = val
+    def _on_slider_value_changed(self, val):
+        # Os ajustes feitos pelo programa bloqueiam o sinal: aqui só chega
+        # clique, arraste ou teclado do usuário, tocando ou pausado.
         self.update_display(val)
         self.sig_seek.emit(val)
 
-    def _on_slider_value_changed(self, val):
-        if not self.is_playing:
-            self.current_index = val
-            self.update_display(val)
-            self.sig_seek.emit(val)
-
     def _on_tick(self):
-        step = max(1, int(1.5 * self.speed_factor))
-        next_idx = self.current_index + step
-        if next_idx >= self.total_points:
-            next_idx = 0
+        now = time.perf_counter()
+        # Teto no passo: depois de a interface travar (abrir outra volta), o
+        # replay continua de onde estava em vez de dar um salto.
+        elapsed = min(MAX_REPLAY_STEP_S, now - self._last_tick)
+        self._last_tick = now
+        self.advance(elapsed)
+
+    def advance(self, elapsed_s: float):
+        """Anda `elapsed_s` segundos de relógio, na velocidade escolhida."""
+        self._clock += elapsed_s * self.speed_factor
+        next_idx = self._index_at(self._clock)
+        if self._clock >= self._time_at(self.total_points - 1):
+            next_idx = 0                    # fim da volta: recomeça da linha
+            self._clock = self._time_at(0)
+        if next_idx == self.current_index:
+            return                          # ainda no mesmo ponto: nada a redesenhar
         self.current_index = next_idx
         self.update_display(next_idx)
         self.sig_seek.emit(next_idx)
@@ -1674,11 +1794,13 @@ class MicroSectorTableWidget(QTableWidget):
             split_str = f"M{m.index + 1:02d}"
             sec_str = m.sector_name
             range_str = f"{m.start_m:.0f}–{m.end_m:.0f}"
-            time_str = f"{m.time_s:.3f} s"
+            time_str = m.formatted_time
             ref_str = f"{m.ref_time_s:.3f} s" if m.ref_time_s is not None else "--"
             delta_str = m.formatted_delta if m.delta_s is not None else "--"
-            avg_spd_str = f"{m.avg_speed:.0f} km/h"
-            min_max_str = f"{m.min_speed:.0f} / {m.max_speed:.0f}"
+            # Trecho que a volta não cobriu não tem tempo — nem velocidade
+            medido = m.time_s > 0
+            avg_spd_str = f"{m.avg_speed:.0f} km/h" if medido else "--"
+            min_max_str = f"{m.min_speed:.0f} / {m.max_speed:.0f}" if medido else "--"
 
             item_split = QTableWidgetItem(split_str)
             item_split.setData(Qt.UserRole, m.start_m)
@@ -1745,8 +1867,11 @@ class CornerTableWidget(QTableWidget):
     def populate(self, metrics: List[ca.CornerMetrics],
                  comparisons: Optional[List[ca.CornerComparison]] = None,
                  speeds: Optional[List[float]] = None,
-                 distances: Optional[List[float]] = None):
+                 distances: Optional[List[float]] = None,
+                 track_length: float = 0.0):
         self.setRowCount(0)
+        if track_length <= 0 and distances:
+            track_length = float(distances[-1])
         comp_dict = {c.corner.index: c for c in (comparisons or [])}
 
         for m in metrics:
@@ -1790,7 +1915,7 @@ class CornerTableWidget(QTableWidget):
                     delta_color = QColor("#ff1744") if d > 0.005 else (QColor("#00e676") if d < -0.005 else QColor(T.TXT_VALUE))
 
             item_name = QTableWidgetItem(c_name)
-            dist_m = m.braking_point_m if m.braking_point_m is not None else (m.corner.start_m(1.0) if m.corner else 0.0)
+            dist_m = m.braking_point_m if m.braking_point_m is not None else (m.corner.start_m(track_length) if m.corner else 0.0)
             item_name.setData(Qt.UserRole, dist_m)
 
             item_brk = QTableWidgetItem(brk_str)
@@ -1973,7 +2098,10 @@ class TrailBrakingStudioWidget(QWidget):
             ch_act, start_m, end_m, apex_m=m.v_min_m, corner_name=c_name, corner_index=idx + 1
         )
 
-        if diag_act and diag_act.steer_points:
+        # Sem freada não há soltura para avaliar: a análise devolve nota 0, que
+        # aparecia em vermelho como se fosse um erro do piloto.
+        freou = bool(diag_act and max(diag_act.brake_points, default=0.0) > 5.0)
+        if freou and diag_act.steer_points:
             self.curve_act.setData(diag_act.steer_points, diag_act.brake_points)
             self.lbl_score_badge.setText(f"Linearidade: {diag_act.linearity_score:.1f}%")
             self.lbl_diag_act.setText(
@@ -1985,9 +2113,13 @@ class TrailBrakingStudioWidget(QWidget):
             self.lbl_anomalies.setText(f"Diagnóstico: {anom_txt}")
             self.lbl_anomalies.setStyleSheet(f"color: {color}; font-weight: bold;")
         else:
+            # A nota e a cor eram da curva ANTERIOR: sem isto a curva sem freio
+            # aparecia com a linearidade de outra.
             self.curve_act.setData([], [])
+            self.lbl_score_badge.setText("Linearidade: --")
             self.lbl_diag_act.setText("Ativa: Sem dados de frenagem neste trecho.")
             self.lbl_anomalies.setText("Diagnóstico: Sem frenagem registrada.")
+            self.lbl_anomalies.setStyleSheet("color: #ffffff;")
 
         # 2. Volta de Referência
         if self._ref_telemetry and self._ref_telemetry.get("times"):
@@ -2021,6 +2153,7 @@ class TelemetryStudioWindow(QMainWindow):
     def __init__(self, library: LapLibrary):
         super().__init__()
         self.library = library
+        self.corner_store = CornerBestStore(library)
 
         self.current_track: str = ""
         self.current_car: str = ""
@@ -2182,6 +2315,8 @@ class TelemetryStudioWindow(QMainWindow):
         btn_demo.clicked.connect(self.load_demo_session)
         btn_layout.addWidget(btn_demo)
 
+        #: Botões que precisam da volta gravada em disco (ver `_sync_export_buttons`)
+        self._export_buttons = []
         row_actions = QHBoxLayout()
         for text, slot in (("ATUALIZAR", self.reload_catalog),
                            ("EXPORTAR (.apex)", self._on_export_apex),
@@ -2195,9 +2330,12 @@ class TelemetryStudioWindow(QMainWindow):
                     border: 1px solid {T.BORDER}; padding: 4px; font-size: 10px; font-weight: bold;
                 }}
                 QPushButton:hover {{ background-color: {T.BG_HEADER}; }}
+                QPushButton:disabled {{ color: {T.TXT_DIM}; border-color: {T.BORDER_SOFT}; }}
             """)
             b.clicked.connect(slot)
             row_actions.addWidget(b)
+            if slot != self.reload_catalog:
+                self._export_buttons.append(b)
         btn_layout.addLayout(row_actions)
 
         layout.addLayout(btn_layout)
@@ -2423,7 +2561,7 @@ class TelemetryStudioWindow(QMainWindow):
         spd = speeds[idx] if idx < len(speeds) else 0.0
         gas = gases[idx] if idx < len(gases) else 0.0
         brk = brakes[idx] if idx < len(brakes) else 0.0
-        gear = gears[idx] if idx < len(gears) else 0
+        gear = gears[idx] if idx < len(gears) else None
         rpm = rpms[idx] if idx < len(rpms) else 0
         steer = steers[idx] if idx < len(steers) else 0.0
         delta = deltas[idx] if idx < len(deltas) else None
@@ -2507,60 +2645,50 @@ class TelemetryStudioWindow(QMainWindow):
 
     def _plot_bicolor_delta(self, plot, x: np.ndarray, y: np.ndarray):
         """
-        Renderiza o canal de Delta temporal (Δt) dividido em trechos verdes e vermelhos:
-          * Delta > 0 (subindo): a volta ativa está perdendo tempo -> renderizar em VERMELHO (#ff3333)
-          * Delta < 0 (descendo): a volta ativa está ganhando tempo -> renderizar em VERDE (#00e676)
-        Interpola com precisão os cruzamentos com a linha zero para continuidade perfeita.
+        Delta em duas cores: VERMELHO perdendo tempo (> 0), VERDE ganhando (< 0).
+
+        Número FIXO de itens, seja qual for a volta. Um item por trecho dava
+        dezenas deles numa volta equilibrada, que cruza o zero o tempo todo, e
+        cada um é um objeto a mais para o Qt redesenhar a cada movimento do
+        cursor. O ponto exato de cada cruzamento é inserido para as duas cores
+        se encontrarem no zero.
         """
-        n = len(x)
+        if len(x) < 2:
+            return
+        perde = y >= 0
+        cruza = np.nonzero(perde[1:] != perde[:-1])[0]
+        if len(cruza):
+            y0, y1 = y[cruza], y[cruza + 1]
+            x_zero = x[cruza] - y0 / (y1 - y0) * (x[cruza + 1] - x[cruza])
+            x = np.insert(x, cruza + 1, x_zero)
+            y = np.insert(y, cruza + 1, 0.0)
+        no_zero = np.zeros(len(y), dtype=bool)
+        no_zero[cruza + 1 + np.arange(len(cruza))] = True
+
+        for visivel, preenche, cor, fundo in (
+                (y >= 0, np.maximum(y, 0.0), "#ff3333", (255, 51, 51, 35)),
+                ((y < 0) | no_zero, np.minimum(y, 0.0), "#00e676", (0, 230, 118, 35))):
+            plot.plot(x, preenche, pen=None, fillLevel=0.0, fillBrush=pg.mkBrush(*fundo))
+            plot.plot(x, np.where(visivel, y, np.nan), connect="finite",
+                      pen=pg.mkPen(cor, width=2.0))
+
+    def _plot_channel(self, plot_key: str, telemetry: dict, channel: str, pen,
+                      scale: float = 1.0, offset: float = 0.0):
+        """
+        Desenha um canal contra a distância.
+
+        X e Y são cortados no MENOR dos dois: volta de versão antiga ou arquivo
+        importado pode trazer um canal mais curto (ou mais longo), e o pyqtgraph
+        levanta exceção com tamanhos diferentes.
+        """
+        xs = telemetry.get("distance") or []
+        ys = telemetry.get(channel) or []
+        n = min(len(xs), len(ys))
         if n < 2:
             return
-
-        pen_pos = pg.mkPen("#ff3333", width=2.0)
-        pen_neg = pg.mkPen("#00e676", width=2.0)
-        brush_pos = pg.mkBrush(255, 51, 51, 35)
-        brush_neg = pg.mkBrush(0, 230, 118, 35)
-
-        curr_sign = None  # 1 para >= 0, -1 para < 0
-        curr_x = []
-        curr_y = []
-
-        for i in range(n):
-            val = float(y[i])
-            sign = 1 if val >= 0 else -1
-
-            if curr_sign is None:
-                curr_sign = sign
-                curr_x.append(float(x[i]))
-                curr_y.append(val)
-            elif sign == curr_sign:
-                curr_x.append(float(x[i]))
-                curr_y.append(val)
-            else:
-                x_prev, y_prev = curr_x[-1], curr_y[-1]
-                x_curr, y_curr = float(x[i]), val
-                denom = y_curr - y_prev
-                if denom != 0:
-                    t = -y_prev / denom
-                    x_zero = x_prev + t * (x_curr - x_prev)
-                else:
-                    x_zero = x_prev
-
-                curr_x.append(x_zero)
-                curr_y.append(0.0)
-
-                pen = pen_pos if curr_sign == 1 else pen_neg
-                brush = brush_pos if curr_sign == 1 else brush_neg
-                plot.plot(curr_x, curr_y, pen=pen, fillLevel=0.0, fillBrush=brush)
-
-                curr_sign = sign
-                curr_x = [x_zero, x_curr]
-                curr_y = [0.0, val]
-
-        if curr_x:
-            pen = pen_pos if curr_sign == 1 else pen_neg
-            brush = brush_pos if curr_sign == 1 else brush_neg
-            plot.plot(curr_x, curr_y, pen=pen, fillLevel=0.0, fillBrush=brush)
+        self.plots[plot_key].plot(
+            np.asarray(xs[:n], dtype=np.float64),
+            np.asarray(ys[:n], dtype=np.float64) * scale + offset, pen=pen)
 
     def redraw_charts(self):
         for p in self.plots.values():
@@ -2575,78 +2703,45 @@ class TelemetryStudioWindow(QMainWindow):
             return
 
         x = self.current_tel.get("distance") or []
-        n = len(x)
-        if n < 2:
+        if len(x) < 2:
             return
+        cur, ref = self.current_tel, self.ref_tel or {}
+
+        def tracejada(cor, largura=1.5):
+            return pg.mkPen(cor, width=largura, style=Qt.DashLine)
 
         # 1. Velocidade (Ciano sólido vs Âmbar tracejado)
-        spd = self.current_tel.get("speed") or []
-        self.plots["speed"].plot(x[:len(spd)], spd[:n], pen=pg.mkPen(LAP_COLOR_MAIN, width=2.0))
-
-        if self.ref_tel:
-            ref_x = self.ref_tel.get("distance") or []
-            ref_spd = self.ref_tel.get("speed") or []
-            if len(ref_x) >= 2:
-                self.plots["speed"].plot(ref_x[:len(ref_spd)], ref_spd,
-                                         pen=pg.mkPen(LAP_COLOR_REF, width=1.8, style=Qt.DashLine))
+        self._plot_channel("speed", cur, "speed", pg.mkPen(LAP_COLOR_MAIN, width=2.0))
+        self._plot_channel("speed", ref, "speed", tracejada(LAP_COLOR_REF, 1.8))
 
         # 2. Pedais (Acelerador Verde + Freio Vermelho)
-        gas = [g * 100.0 for g in (self.current_tel.get("gas") or [])]
-        brk = [b * 100.0 for b in (self.current_tel.get("brake") or [])]
-        self.plots["pedals"].plot(x[:len(gas)], gas[:n], pen=pg.mkPen("#00e676", width=2.0))
-        self.plots["pedals"].plot(x[:len(brk)], brk[:n], pen=pg.mkPen("#ff1744", width=2.0))
+        self._plot_channel("pedals", cur, "gas", pg.mkPen("#00e676", width=2.0), 100.0)
+        self._plot_channel("pedals", cur, "brake", pg.mkPen("#ff1744", width=2.0), 100.0)
+        self._plot_channel("pedals", ref, "gas", tracejada("#81c784"), 100.0)
+        self._plot_channel("pedals", ref, "brake", tracejada("#ff8a80"), 100.0)
 
-        if self.ref_tel:
-            ref_gas = [g * 100.0 for g in (self.ref_tel.get("gas") or [])]
-            ref_brk = [b * 100.0 for b in (self.ref_tel.get("brake") or [])]
-            ref_x = self.ref_tel.get("distance") or []
-            if len(ref_x) >= 2:
-                self.plots["pedals"].plot(ref_x[:len(ref_gas)], ref_gas,
-                                          pen=pg.mkPen("#81c784", width=1.5, style=Qt.DashLine))
-                self.plots["pedals"].plot(ref_x[:len(ref_brk)], ref_brk,
-                                          pen=pg.mkPen("#ff8a80", width=1.5, style=Qt.DashLine))
-
-        # 3. Marcha (Amarelo sólido vs Branco tracejado)
-        gear = self.current_tel.get("gear") or []
-        self.plots["gear"].plot(x[:len(gear)], gear[:n], pen=pg.mkPen("#ffea00", width=2.0))
-
-        if self.ref_tel:
-            ref_gear = self.ref_tel.get("gear") or []
-            ref_x = self.ref_tel.get("distance") or []
-            if len(ref_x) >= 2:
-                self.plots["gear"].plot(ref_x[:len(ref_gear)], ref_gear,
-                                        pen=pg.mkPen("#ffffff", width=1.5, style=Qt.DashLine))
+        # 3. Marcha (Amarelo sólido vs Branco tracejado), na numeração do
+        #    piloto: -1=Ré, 0=Neutro, 1=1ª (ver raw_gear_to_display)
+        self._plot_channel("gear", cur, "gear", pg.mkPen("#ffea00", width=2.0), offset=-1.0)
+        self._plot_channel("gear", ref, "gear", tracejada("#ffffff"), offset=-1.0)
 
         # 4. Volante (Amarelo sólido vs Laranja tracejado)
-        steer = self.current_tel.get("steer") or []
-        self.plots["steer"].plot(x[:len(steer)], steer[:n], pen=pg.mkPen("#ffd23f", width=2.0))
+        self._plot_channel("steer", cur, "steer", pg.mkPen("#ffd23f", width=2.0))
         self.plots["steer"].addLine(y=0, pen=pg.mkPen("#555555", style=Qt.DashLine))
-
-        if self.ref_tel:
-            ref_steer = self.ref_tel.get("steer") or []
-            ref_x = self.ref_tel.get("distance") or []
-            if len(ref_x) >= 2:
-                self.plots["steer"].plot(ref_x[:len(ref_steer)], ref_steer,
-                                         pen=pg.mkPen("#ff9100", width=1.5, style=Qt.DashLine))
+        self._plot_channel("steer", ref, "steer", tracejada("#ff9100"))
 
         # 5. Delta de Tempo (Δt: Verde = ganhando, Vermelho = perdendo; Eixo -400ms a +400ms com auto-scale)
         plot_delta = self.plots["delta"]
         plot_delta.addLine(y=0, pen=pg.mkPen("#ffffff", width=1.0, style=Qt.DashLine))
 
-        if self.ref_tel and "delta" in self.current_tel:
-            deltas = self.current_tel.get("delta") or []
-            if len(deltas) >= 2 and len(x) >= 2:
-                pts_n = min(len(x), len(deltas))
-                x_pts = np.array(x[:pts_n], dtype=np.float64)
-                y_pts = np.array(deltas[:pts_n], dtype=np.float64)
-
-                self._plot_bicolor_delta(plot_delta, x_pts, y_pts)
-
-                max_abs = float(np.max(np.abs(y_pts))) if len(y_pts) > 0 else 0.4
-                y_limit = max(0.400, max_abs * 1.15)
-                plot_delta.setYRange(-y_limit, y_limit, padding=0.02)
-        else:
-            plot_delta.setYRange(-0.400, 0.400, padding=0.02)
+        y_limit = 0.400
+        deltas = (cur.get("delta") or []) if ref else []
+        pts_n = min(len(x), len(deltas))
+        if pts_n >= 2:
+            y_pts = np.asarray(deltas[:pts_n], dtype=np.float64)
+            self._plot_bicolor_delta(plot_delta, np.asarray(x[:pts_n], dtype=np.float64), y_pts)
+            y_limit = max(y_limit, float(np.max(np.abs(y_pts))) * 1.15)
+        plot_delta.setYRange(-y_limit, y_limit, padding=0.02)
 
         # Posiciona as linhas verticais de limites de setores S1 e S2
         if self.sector_analysis and len(self.sector_analysis.sectors) >= 2:
@@ -3031,7 +3126,7 @@ class TelemetryStudioWindow(QMainWindow):
         rec = None
         if hasattr(self, "_demo_records"):
             for r in self._demo_records:
-                if r.lap_id == lap_id:
+                if (r.track, r.car, r.lap_id) == (track, car, lap_id):
                     rec = r
                     break
         if rec is None:
@@ -3049,140 +3144,152 @@ class TelemetryStudioWindow(QMainWindow):
             cmap = ca.build_auto_corner_map(track_name, telemetry, track_len)
         return cmap
 
-    def load_lap(self, track: str, car: str, rec: LapRecord):
-        self.current_track = track
-        self.current_car = car
-        self.current_rec = rec
-        if hasattr(self, "_mock_telemetries") and rec.lap_id in self._mock_telemetries:
-            self.current_tel = self._mock_telemetries[rec.lap_id]
-        else:
-            self.current_tel = self.library.load_telemetry(track, car, rec) or {}
+    def _telemetry_of(self, track: str, car: str, rec: LapRecord) -> dict:
+        """
+        Telemetria de uma volta, demo ou do catálogo.
 
-        if not self.current_tel:
+        Devolve um dicionário novo (as listas são as mesmas): o estúdio troca o
+        canal `delta` pelo delta contra a referência escolhida, e isso não pode
+        vazar para a cópia que a biblioteca guarda em cache.
+        """
+        tel = self._mock_telemetries.get(rec.lap_id)
+        if tel is None:
+            tel = self.library.load_telemetry(track, car, rec)
+        return dict(tel or {})
+
+    def load_lap(self, track: str, car: str, rec: LapRecord):
+        telemetry = self._telemetry_of(track, car, rec)
+        if not telemetry:
             self.lbl_status.setText("Falha ao abrir telemetria desta volta.")
             return
 
-        distances = self.current_tel.get("distance") or []
-        self.corner_map = self._get_or_detect_corner_map(track, self.current_tel)
-
+        self.playback.pause()
+        self.current_track = track
+        self.current_car = car
+        self.current_rec = rec
+        self.current_tel = telemetry
+        self._sync_export_buttons()
+        self.corner_map = self._get_or_detect_corner_map(track, telemetry)
         if self.corner_map and self.corner_map.corners:
-            self.corner_metrics = ca.analyze_lap(self.current_tel, self.corner_map.corners, self.corner_map.track_length)
+            self.corner_metrics = ca.analyze_lap(
+                telemetry, self.corner_map.corners, self.corner_map.track_length)
         else:
             self.corner_metrics = []
 
         self._populate_ref_combos()
-
-        # Análise de Setores e Micro-setores
-        best_rec = self.library.best_lap(track, car)
-        best_sec_s = [ms / 1000.0 for ms in best_rec.sector_times_ms] if (best_rec and best_rec.sector_times_ms) else None
-        self.sector_analysis = sa.analyze_sectors_and_micro(
-            self.current_tel, self.ref_tel, num_micro_per_sector=8,
-            best_sector_times_s=best_sec_s
-        )
-        self.sectors_ribbon.update_analysis(self.sector_analysis)
-        self.micro_table.populate(self.sector_analysis)
-        self.track_map.set_sector_analysis(self.sector_analysis)
-        self.track_map.set_lap_data(self.current_tel, self.corner_map, self.corner_metrics)
-        self.corner_table.populate(self.corner_metrics, self.corner_comparisons,
-                                   speeds=self.current_tel.get("speed"), distances=distances)
-        if hasattr(self, 'trail_braking_widget'):
-            self.trail_braking_widget.set_data(
-                self.corner_metrics, self.current_tel, self.ref_tel, self.corner_map
-            )
-        self._update_ideal_corners_label()
-        self.playback.set_total_points(self.track_map.total_points)
-
-        # Configura a nuvem G-G Pós-Treino
-        cur_lat = self.current_tel.get("g_lat") or []
-        cur_lon = self.current_tel.get("g_lon") or []
-        ref_lat = self.ref_tel.get("g_lat") or [] if self.ref_tel else []
-        ref_lon = self.ref_tel.get("g_lon") or [] if self.ref_tel else []
-        self.hud.set_lap_g_data(cur_lat, cur_lon, ref_lat, ref_lon)
-
+        self._set_reference(self.combo_ref.currentData())
         self.lbl_session_title.setText(
             f"{track}  ·  {car}  ·  Volta {rec.lap_number} ({rec.lap_time_str})")
-        self.redraw_charts()
-        self._on_point_seek(0)
+        self._refresh_all_views(new_lap=True)
 
     def _populate_ref_combos(self):
+        """
+        Remonta a lista de referências e escolhe a primeira que houver.
+
+        Não emite sinal: quem chama carrega a referência e redesenha UMA vez.
+        """
+        cur = self.current_rec
         self.combo_ref.blockSignals(True)
         self.combo_ref.clear()
         self.combo_ref.addItem("Sem Referência (Análise Solo)", None)
 
-        # Se houver voltas demo em memória
-        if hasattr(self, "_demo_records") and self._demo_records:
-            for r in self._demo_records:
-                if self.current_rec and r.lap_id == self.current_rec.lap_id:
-                    continue
-                self.combo_ref.addItem(f"★ {r.label(with_date=False)} ({r.lap_time_str})", r)
+        # Voltas demo só servem de referência na pista e no carro delas
+        for r in self._demo_records:
+            if (r.track, r.car) != (self.current_track, self.current_car):
+                continue
+            if cur and r.lap_id == cur.lap_id:
+                continue
+            self.combo_ref.addItem(f"★ {r.label(with_date=False)} ({r.lap_time_str})", r)
 
         best = self.library.best_lap(self.current_track, self.current_car)
-        if best and self.current_rec and best.lap_id != self.current_rec.lap_id:
+        if best and cur and best.lap_id != cur.lap_id:
             self.combo_ref.addItem(f"★ Melhor Volta ({best.lap_time_str})", best)
 
-        all_laps = self.library.records(self.current_track, self.current_car)
-        for r in all_laps:
-            if self.current_rec and r.lap_id == self.current_rec.lap_id:
+        for r in self.library.records(self.current_track, self.current_car):
+            if cur and r.lap_id == cur.lap_id:
                 continue
             if best and r.lap_id == best.lap_id:
                 continue
             self.combo_ref.addItem(f"Volta {r.lap_number} ({r.lap_time_str}) - {r.date_str}", r)
 
+        self.combo_ref.setCurrentIndex(1 if self.combo_ref.count() > 1 else 0)
         self.combo_ref.blockSignals(False)
 
-        if self.combo_ref.count() > 1:
-            self.combo_ref.setCurrentIndex(1)
-            self._on_ref_combo_changed()
-
     def _on_ref_combo_changed(self):
-        ref_rec = self.combo_ref.currentData()
-        if ref_rec is not None:
-            self.ref_rec = ref_rec
-            if hasattr(self, "_mock_telemetries") and ref_rec.lap_id in self._mock_telemetries:
-                self.ref_tel = self._mock_telemetries[ref_rec.lap_id]
-            else:
-                self.ref_tel = self.library.load_telemetry(self.current_track, self.current_car, ref_rec) or {}
-            self._compute_deltas()
-            if self.corner_map and self.ref_tel and self.corner_map.corners:
-                self.corner_comparisons = ca.compare_laps(
-                    self.current_tel, self.ref_tel, self.corner_map.corners, self.corner_map.track_length)
-        else:
-            self.ref_rec = None
-            self.ref_tel = {}
-            self.corner_comparisons = []
-            if "delta" in self.current_tel:
-                del self.current_tel["delta"]
+        if not self.current_tel:
+            return
+        self._set_reference(self.combo_ref.currentData())
+        self._refresh_all_views(new_lap=False)
 
-        best_rec = self.library.best_lap(self.current_track, self.current_car)
-        best_sec_s = [ms / 1000.0 for ms in best_rec.sector_times_ms] if (best_rec and best_rec.sector_times_ms) else None
+    def _set_reference(self, ref_rec: Optional[LapRecord]):
+        """
+        Troca a referência, ou a remove com None. Não desenha nada.
+
+        O None precisa limpar TUDO: abrir uma pista com uma volta só mantinha a
+        referência da pista anterior, e o delta saía contra outro circuito.
+        """
+        self.ref_rec = ref_rec
+        self.ref_tel = (self._telemetry_of(self.current_track, self.current_car, ref_rec)
+                        if ref_rec is not None else {})
+        self.corner_comparisons = []
+        # O `delta` gravado na volta é contra a referência que valia NA PISTA
+        self.current_tel.pop("delta", None)
+        if not self.ref_tel:
+            return
+        self._compute_deltas()
+        if self.corner_map and self.corner_map.corners:
+            self.corner_comparisons = ca.compare_laps(
+                self.current_tel, self.ref_tel,
+                self.corner_map.corners, self.corner_map.track_length)
+
+    def _best_sector_times_s(self) -> Optional[List[float]]:
+        if self._is_demo(self.current_rec):
+            best = min(self._demo_records, key=lambda r: r.lap_time_ms, default=None)
+        else:
+            best = self.library.best_lap(self.current_track, self.current_car)
+        if best is None or not best.sector_times_ms:
+            return None
+        return [ms / 1000.0 for ms in best.sector_times_ms]
+
+    def _refresh_all_views(self, new_lap: bool):
+        """
+        Redesenha a tela inteira a partir do que está carregado, uma vez.
+
+        É o ÚNICO caminho de desenho: abrir uma volta passava três vezes pela
+        mesma sequência (combo, troca de referência e o próprio load_lap).
+        """
+        cur, ref = self.current_tel, self.ref_tel
         self.sector_analysis = sa.analyze_sectors_and_micro(
-            self.current_tel, self.ref_tel, num_micro_per_sector=8,
-            best_sector_times_s=best_sec_s
-        )
+            cur, ref, num_micro_per_sector=8,
+            best_sector_times_s=self._best_sector_times_s(),
+            sector_times_ms=(self.current_rec.sector_times_ms
+                             if self.current_rec else None),
+            track_length=self.corner_map.track_length if self.corner_map else 0.0)
         self.sectors_ribbon.update_analysis(self.sector_analysis)
         self.micro_table.populate(self.sector_analysis)
-        self.track_map.set_sector_analysis(self.sector_analysis)
-        self.track_map.set_reference_lap_data(self.ref_tel)
-        self.corner_table.populate(self.corner_metrics, self.corner_comparisons,
-                                   speeds=self.current_tel.get("speed"), distances=self.current_tel.get("distance"))
-        if hasattr(self, 'trail_braking_widget'):
-            self.trail_braking_widget.set_data(
-                self.corner_metrics, self.current_tel, self.ref_tel, self.corner_map
-            )
-        self._update_ideal_corners_label()
 
-        ref_lat = self.ref_tel.get("g_lat") or [] if self.ref_tel else []
-        ref_lon = self.ref_tel.get("g_lon") or [] if self.ref_tel else []
-        cur_lat = self.current_tel.get("g_lat") or []
-        cur_lon = self.current_tel.get("g_lon") or []
-        self.hud.set_lap_g_data(cur_lat, cur_lon, ref_lat, ref_lon)
+        self.track_map.set_sector_analysis(self.sector_analysis)
+        if new_lap:
+            self.track_map.set_lap_data(cur, self.corner_map, self.corner_metrics)
+        self.track_map.set_reference_lap_data(ref)
+
+        self.corner_table.populate(
+            self.corner_metrics, self.corner_comparisons,
+            speeds=cur.get("speed"), distances=cur.get("distance"),
+            track_length=self.corner_map.track_length if self.corner_map else 0.0)
+        self.trail_braking_widget.set_data(
+            self.corner_metrics, cur, ref, self.corner_map)
+        self._update_ideal_corners_label()
+        self.hud.set_lap_g_data(cur.get("g_lat") or [], cur.get("g_lon") or [],
+                                ref.get("g_lat") or [], ref.get("g_lon") or [])
+        if new_lap:
+            self.playback.set_total_points(self.track_map.total_points, cur.get("times"))
 
         self.redraw_charts()
-        self._on_point_seek(self.playback.current_index)
+        self._on_point_seek(0 if new_lap else self.playback.current_index)
 
     def _compute_deltas(self):
-        if not self.current_tel or not self.ref_tel:
-            return
+        """Delta contra a referência, casando as voltas por distância normalizada."""
         cur_dists = self.current_tel.get("distance") or []
         cur_times = self.current_tel.get("times") or []
         ref_dists = self.ref_tel.get("distance") or []
@@ -3193,29 +3300,14 @@ class TelemetryStudioWindow(QMainWindow):
         if n_cur < 2 or n_ref < 2:
             return
 
-        tot_act = float(cur_dists[n_cur - 1]) if cur_dists[n_cur - 1] > 0 else 1.0
-        tot_ref = float(ref_dists[n_ref - 1]) if ref_dists[n_ref - 1] > 0 else 1.0
-
-        deltas = []
-        for i in range(n_cur):
-            d_act = cur_dists[i]
-            p = _clamp(d_act / tot_act, 0.0, 1.0)
-            d_ref_target = p * tot_ref
-
-            j = bisect.bisect_left(ref_dists, d_ref_target, 0, n_ref)
-            if j <= 0:
-                ref_t = float(ref_times[0])
-            elif j >= n_ref:
-                ref_t = float(ref_times[n_ref - 1])
-            else:
-                d0, d1 = ref_dists[j - 1], ref_dists[j]
-                t0, t1 = ref_times[j - 1], ref_times[j]
-                ratio = (d_ref_target - d0) / (d1 - d0) if d1 != d0 else 0.0
-                ref_t = t0 + ratio * (t1 - t0)
-
-            deltas.append(float(cur_times[i] - ref_t))
-
-        self.current_tel["delta"] = deltas
+        d_cur = np.asarray(cur_dists[:n_cur], dtype=np.float64)
+        d_ref = np.asarray(ref_dists[:n_ref], dtype=np.float64)
+        tot_cur = d_cur[-1] if d_cur[-1] > 0 else 1.0
+        tot_ref = d_ref[-1] if d_ref[-1] > 0 else 1.0
+        alvo = np.clip(d_cur / tot_cur, 0.0, 1.0) * tot_ref
+        t_ref = np.interp(alvo, d_ref, np.asarray(ref_times[:n_ref], dtype=np.float64))
+        self.current_tel["delta"] = (
+            np.asarray(cur_times[:n_cur], dtype=np.float64) - t_ref).tolist()
 
     def _on_heat_mode_changed(self):
         mode = self.combo_heat.currentData()
@@ -3350,78 +3442,54 @@ class TelemetryStudioWindow(QMainWindow):
         self.reload_catalog()
         self._select_tree_lap(act_rec.lap_id)
 
-        self.current_track = TRACK_NAME
-        self.current_car = CAR_NAME
-        self.current_rec = act_rec
-        self.current_tel = act_tel
-        self.ref_rec = ref_rec
-        self.ref_tel = ref_tel
-
-        self._compute_deltas()
-
-        self.corner_map = self._get_or_detect_corner_map(TRACK_NAME, act_tel)
-        if self.corner_map and self.corner_map.corners:
-            self.corner_metrics = ca.analyze_lap(act_tel, self.corner_map.corners, self.corner_map.track_length)
-            self.corner_comparisons = ca.compare_laps(
-                act_tel, ref_tel, self.corner_map.corners, self.corner_map.track_length)
-        else:
-            self.corner_metrics = []
-            self.corner_comparisons = []
-
-        self._populate_ref_combos()
-
-        self.combo_ref.blockSignals(True)
-        idx_ref = self.combo_ref.findData(ref_rec)
-        if idx_ref >= 0:
-            self.combo_ref.setCurrentIndex(idx_ref)
-        elif self.combo_ref.count() > 1:
-            self.combo_ref.setCurrentIndex(1)
-        self.combo_ref.blockSignals(False)
-
-        self.sector_analysis = sa.analyze_sectors_and_micro(
-            act_tel, ref_tel, num_micro_per_sector=8,
-            best_sector_times_s=[30.550, 32.680, 28.690]
-        )
-        self.sectors_ribbon.update_analysis(self.sector_analysis)
-        self.micro_table.populate(self.sector_analysis)
-        self.track_map.set_sector_analysis(self.sector_analysis)
-        self.track_map.set_lap_data(act_tel, self.corner_map, self.corner_metrics)
-        self.track_map.set_reference_lap_data(ref_tel)
-        self.corner_table.populate(self.corner_metrics, self.corner_comparisons,
-                                   speeds=act_tel.get("speed"), distances=act_tel.get("distance"))
-        if hasattr(self, 'trail_braking_widget'):
-            self.trail_braking_widget.set_data(
-                self.corner_metrics, act_tel, ref_tel, self.corner_map
-            )
-        self._update_ideal_corners_label()
-        self.playback.set_total_points(self.track_map.total_points)
-
-        self.hud.set_lap_g_data(act_tel.get("g_lat"), act_tel.get("g_lon"),
-                                ref_tel.get("g_lat"), ref_tel.get("g_lon"))
-
+        # A outra volta demo é a primeira da lista de referências
+        self.load_lap(TRACK_NAME, CAR_NAME, act_rec)
         self.lbl_session_title.setText(
             f"⚡ DEMO — {TRACK_NAME} · {CAR_NAME} · Volta 2 vs Volta 1 (Δ -0.580s)")
         self.lbl_status.setText("Sessão demo carregada com sobreposição ativa (Volta 2 vs Volta 1 Referência).")
-        self.redraw_charts()
-        self._on_point_seek(0)
+
+    def closeEvent(self, event):
+        # Fechar só esconde a janela (o dashboard a reabre): sem parar o replay
+        # o timer continuaria desenhando a 40 Hz numa tela que ninguém vê.
+        self.playback.pause()
+        super().closeEvent(event)
 
     # -- Exportações --------------------------------------------------------
 
-    def _on_export_report(self):
-        if not self.current_rec:
-            return
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "mapa_module", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mapa.pyw"))
-        mapa_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mapa_mod)
+    DEMO_EXPORT_MSG = "Volta de demonstração: não está gravada, não há o que exportar."
 
-        dlg = mapa_mod.LapReportDialog(self, self.library, self.current_track, self.current_car,
-                                       self.current_rec, ref_rec=self.ref_rec)
+    def _is_demo(self, rec: Optional[LapRecord]) -> bool:
+        return rec is not None and rec.lap_id in self._mock_telemetries
+
+    def _sync_export_buttons(self):
+        """
+        A volta demo só existe na memória desta janela: os três exportadores
+        leem do disco e falhavam — o MoTeC, calado.
+        """
+        demo = self._is_demo(self.current_rec)
+        for b in self._export_buttons:
+            b.setEnabled(not demo)
+            b.setToolTip(self.DEMO_EXPORT_MSG if demo else "")
+
+    def _can_export(self) -> bool:
+        """Há uma volta de verdade aberta? Se não, diz o motivo na barra."""
+        if not self.current_rec:
+            self.lbl_status.setText("Selecione uma volta para exportar.")
+            return False
+        if self._is_demo(self.current_rec):
+            self.lbl_status.setText(self.DEMO_EXPORT_MSG)
+            return False
+        return True
+
+    def _on_export_report(self):
+        if not self._can_export():
+            return
+        dlg = LapReportDialog(self, self.library, self.current_track, self.current_car,
+                              self.current_rec, ref_rec=self.ref_rec)
         dlg.exec_()
 
     def _on_export_motec(self):
-        if not self.current_rec:
+        if not self._can_export():
             return
         sug = f"{self.current_track}_{self.current_car}_V{self.current_rec.lap_number}.ld".replace(" ", "_")
         path, _ = QFileDialog.getSaveFileName(self, "Exportar MoTeC", sug, "MoTeC i2 Log (*.ld)")
@@ -3430,14 +3498,15 @@ class TelemetryStudioWindow(QMainWindow):
                 path += ".ld"
             if self.library.export_motec(self.current_track, self.current_car, self.current_rec, path):
                 self.lbl_status.setText(f"Exportado MoTeC: {os.path.basename(path)}")
+            else:
+                self.lbl_status.setText(f"Falha ao exportar MoTeC (detalhes em {log_hint()}).")
 
     def _update_ideal_corners_label(self):
         try:
-            from core.corner_bests import CornerBestStore
-            store = CornerBestStore(self.library)
-            summary = store.get_summary(self.current_track, self.current_car,
-                                        corners=self.corner_map.corners if self.corner_map else None,
-                                        track_length=self.corner_map.track_length if self.corner_map else 0.0)
+            summary = self.corner_store.get_summary(
+                self.current_track, self.current_car,
+                corners=self.corner_map.corners if self.corner_map else None,
+                track_length=self.corner_map.track_length if self.corner_map else 0.0)
             if summary and summary.ideal_time_s > 0:
                 self.lbl_ideal_corners.setText(f"Ideal Teórica (Trechos): {summary.ideal_time_str} (Potencial na mesa: {summary.delta_str})")
             else:
@@ -3463,6 +3532,8 @@ class TelemetryStudioWindow(QMainWindow):
         """)
         act_export = menu.addAction("📦 Exportar Pacote de Volta (.apex)")
         act_report = menu.addAction("📊 Relatório de Desempenho")
+        for act in (act_export, act_report):
+            act.setEnabled(not self._is_demo(self.current_rec))
         action = menu.exec_(self.tree.viewport().mapToGlobal(pos))
         if action == act_export:
             self._on_export_apex()
@@ -3483,8 +3554,7 @@ class TelemetryStudioWindow(QMainWindow):
             self.lbl_status.setText("Erro ao importar pacote de volta.")
 
     def _on_export_apex(self):
-        if not self.current_rec:
-            self.lbl_status.setText("Selecione uma volta para exportar o pacote .apex.")
+        if not self._can_export():
             return
         track = self.current_track or self.current_rec.track
         car = self.current_car or self.current_rec.car
@@ -3496,7 +3566,7 @@ class TelemetryStudioWindow(QMainWindow):
         if self.library.export_lap_file(track, car, self.current_rec, path):
             self.lbl_status.setText(f"Pacote .apex exportado: {os.path.basename(path)}")
         else:
-            self.lbl_status.setText("Erro ao exportar pacote .apex.")
+            self.lbl_status.setText(f"Erro ao exportar pacote .apex (detalhes em {log_hint()}).")
 
 
 def main():

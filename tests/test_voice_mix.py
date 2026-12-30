@@ -145,8 +145,16 @@ def test_canal_multiplica_o_volume_geral():
     mix.set_level("track", 50)
     assert mix.volume_for("wind", master=100) == 50
     assert mix.volume_for("wind", master=80) == 40
-    assert mix.volume_for("wind", master=0) == 1     # nunca zera por engano
     return "50% de 100 = 50; 50% de 80 = 40"
+
+
+def test_volume_geral_no_zero_e_mudo():
+    """Volume geral 0 é silêncio, não um sussurro a 1%."""
+    mix = VoiceMix()
+    assert mix.volume_for("wind", master=0) is None
+    assert mix.volume_for("flag:PRETA", master=0) is None
+    assert mix.volume_for("wind", master=-5) is None
+    return "None em todos os canais"
 
 
 def test_volume_nunca_vira_zero_por_arredondamento():
@@ -222,6 +230,11 @@ def test_canal_desconhecido_no_arquivo_e_ignorado():
 def test_from_dict_aceita_lixo():
     for lixo in (None, [], "texto", 42):
         assert VoiceMix.from_dict(lixo).to_dict() == {}
+    # Um canal ilegível não leva os outros junto
+    mix = VoiceMix.from_dict({"car": "alto", "track": None, "flags": True,
+                              "coach_cue": float("inf"), "pace": float("nan"),
+                              "corner": [1], "driving": 30})
+    assert mix.to_dict() == {"driving": 30}, mix.to_dict()
     return "lixo no config vira mesa padrão"
 
 
@@ -274,6 +287,7 @@ for nome, fn in [
     ("chave vazia não estoura", test_canal_vazio_ou_nulo),
     ("canal no zero não fala", test_canal_no_zero_nao_fala),
     ("canal multiplica o volume geral", test_canal_multiplica_o_volume_geral),
+    ("volume geral no zero é mudo", test_volume_geral_no_zero_e_mudo),
     ("volume nunca zera por arredondamento",
      test_volume_nunca_vira_zero_por_arredondamento),
     ("níveis fora da faixa são contidos", test_niveis_fora_da_faixa_sao_contidos),

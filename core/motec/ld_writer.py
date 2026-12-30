@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import datetime
 import struct
-from dataclasses import dataclass, field
-from typing import List, Optional, Union
+import unicodedata
+from dataclasses import dataclass
+from typing import List, Optional
 import numpy as np
 
 
@@ -70,8 +71,16 @@ CHAN_SIZE = struct.calcsize(CHAN_FORMAT)    # 124
 
 
 def _pad_string(text: str, length: int) -> bytes:
-    """Codifica string em ASCII com terminação nula e preenchimento."""
-    encoded = text.encode('ascii', errors='replace')[:length]
+    """
+    Codifica string em ASCII com terminação nula e preenchimento.
+
+    O último byte é SEMPRE nulo: sem ele, um nome que ocupasse o campo inteiro
+    emendava no campo seguinte na leitura do i2. Acento vira a letra sem acento
+    ("José" -> "Jose"), e não "?".
+    """
+    limpo = unicodedata.normalize("NFKD", str(text).replace("—", "-").replace("–", "-"))
+    limpo = "".join(c for c in limpo if not unicodedata.combining(c))
+    encoded = limpo.encode('ascii', errors='replace')[:length - 1]
     return encoded.ljust(length, b'\x00')
 
 
@@ -198,9 +207,14 @@ def read_ld_file(filepath: str) -> dict:
     """
     Função utilitária de teste e validação: lê e decodifica um arquivo .ld.
     Retorna dicionário com metadados e canais extraídos.
+
+    Levanta ValueError se o arquivo for menor que o cabeçalho.
     """
     with open(filepath, "rb") as f:
         content = f.read()
+    if len(content) < HEAD_SIZE:
+        raise ValueError(f"Arquivo .ld truncado: {len(content)} bytes, "
+                         f"o cabeçalho sozinho tem {HEAD_SIZE}.")
 
     # Desempacota cabeçalho
     head_raw = struct.unpack(HEAD_FORMAT, content[:HEAD_SIZE])
@@ -243,7 +257,12 @@ def read_ld_file(filepath: str) -> dict:
     # Desempacota canais
     channels = {}
     cur_meta = meta_ptr
-    while cur_meta > 0 and (cur_meta + CHAN_SIZE) <= len(content):
+    # Os cabeçalhos formam uma lista ligada; num arquivo corrompido ela pode
+    # apontar para trás e a leitura não terminaria nunca.
+    visited = set()
+    while (cur_meta > 0 and cur_meta not in visited
+           and (cur_meta + CHAN_SIZE) <= len(content)):
+        visited.add(cur_meta)
         chan_raw = struct.unpack(CHAN_FORMAT, content[cur_meta:cur_meta + CHAN_SIZE])
         (
             prev_pos, next_pos, d_ptr, d_len,

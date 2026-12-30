@@ -53,7 +53,13 @@ from core.race_engineer import Advice, ATTENTION, INFO
 #: sete segundos — o piloto ouve "Ferradura chegando" e passa por outra curva
 #: antes de chegar nela. Por tempo, a dica cai sempre no mesmo lugar da
 #: cabeça dele, seja numa reta longa ou saindo de uma segunda marcha.
+#:
+#: É o piso: frase comprida sai mais cedo, para terminar antes da freada
+#: (ver `_speech_s`).
 APPROACH_PREFERRED_LEAD_S = 3.0
+#: Ritmo da voz no ajuste padrão, em palavras por segundo (as "vinte palavras
+#: em cinco segundos" de core/voice.py).
+SPEECH_WORDS_PER_S = 4.0
 #: Antecedência MÍNIMA. Abaixo disto o piloto ouve a frase enquanto já está
 #: freando, e a dica vira atrapalho.
 APPROACH_LEAD_S = 1.2
@@ -254,10 +260,13 @@ class CornerProfile:
             self.avg_loss_s = ((1.0 - PROFILE_ALPHA) * self.avg_loss_s
                                + PROFILE_ALPHA * delta_time)
         self.last_loss_s = delta_time
-        self.streak = self.streak + 1 if delta_time > MIN_COACH_LOSS_S else 0
-        if cause:
-            self.cause = cause
-            self.cause_value = cause_value
+        perdeu = delta_time > MIN_COACH_LOSS_S
+        self.streak = self.streak + 1 if perdeu else 0
+        # A causa é a da ÚLTIMA passagem. Guardar a antiga quando a curva saiu
+        # boa fazia o coach mandar corrigir, na volta seguinte, o que o piloto
+        # tinha acabado de corrigir.
+        self.cause = cause if perdeu else CAUSE_NONE
+        self.cause_value = cause_value if perdeu else 0.0
 
 
 def dominant_cause(cmp_: "ca.CornerComparison"):
@@ -302,9 +311,25 @@ def _decimos(seconds: float) -> str:
     return "1 décimo" if d == 1 else f"{d} décimos"
 
 
+def _speech_s(text: str) -> float:
+    """Quanto tempo a voz leva para dizer a frase, em segundos."""
+    return len(text.split()) / SPEECH_WORDS_PER_S
+
+
 # ---------------------------------------------------------------------------
 # O coach
 # ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class _LapState:
+    """O que o coach já disse numa volta — e o que ele sabe sobre ela."""
+    cued: set = dataclasses.field(default_factory=set)
+    fed_back: set = dataclasses.field(default_factory=set)
+    cues: int = 0
+    feedbacks: int = 0
+    touched_pits: bool = False
+    telemetry: dict = dataclasses.field(default_factory=dict)
+
 
 class LiveCoach:
     """
@@ -324,14 +349,15 @@ class LiveCoach:
         self.profiles: Dict[int, CornerProfile] = {}
 
         self._last_distance = -1.0
-        self._cued: set = set()
-        self._fed_back: set = set()
         self._last_spoke_at = -999.0
-        self._lap_cue_count = 0
-        self._lap_feedback_count = 0
         self._ref_signature = None
-        self._lap_touched_pits = False
         self._bests_dirty = False
+        # A pista é um círculo e as janelas de fala atravessam a linha: a dica
+        # da Curva 1 sai ainda na volta anterior, e o veredito da última curva,
+        # já na seguinte. Cada um conta na volta a que pertence.
+        self._lap = _LapState()
+        self._prev_lap = _LapState()
+        self._next_lap = _LapState()
 
     # -- configuração --------------------------------------------------------
 
@@ -346,16 +372,29 @@ class LiveCoach:
 
     def reset_lap(self) -> None:
         """Zera só o estado da volta: o aprendizado das curvas continua."""
-        self._cued.clear()
-        self._fed_back.clear()
-        self._lap_cue_count = 0
-        self._lap_feedback_count = 0
-        self._lap_touched_pits = False
+        self._lap = _LapState()
+        self._prev_lap = _LapState()
+        self._next_lap = _LapState()
+
+    def _turn_lap(self) -> None:
+        """Cruzou a linha: a volta em curso vira a anterior."""
+        self._prev_lap, self._lap = self._lap, self._next_lap
+        self._next_lap = _LapState()
 
     def set_track(self, corners: List["ca.Corner"], track_length: float) -> None:
-        """Curvas da pista atual. Mapa novo derruba o que foi aprendido."""
-        novo = [c.index for c in (corners or [])]
-        if novo != [c.index for c in self.corners] or track_length != self.track_length:
+        """
+        Curvas da pista atual. Mapa novo derruba o que foi aprendido.
+
+        "Novo" é qualquer curva em outro lugar, não só outra quantidade delas:
+        um mapa refeito com as mesmas dez curvas em posições diferentes faria
+        o tempo aprendido num trecho ser cobrado em outro.
+        """
+        def geometria(curvas):
+            return [(c.index, round(c.start, 5), round(c.end, 5), c.direction)
+                    for c in curvas]
+
+        if (geometria(corners or []) != geometria(self.corners)
+                or track_length != self.track_length):
             self.profiles.clear()
             self.ref_metrics.clear()
             self._ref_signature = None
@@ -495,8 +534,14 @@ class LiveCoach:
                 continue
             profile.target_section_s = alvo_s
             profile.target_metrics = alvo_metrics
+            if agora - alvo_s > MAX_MEANINGFUL_LOSS_S:
+                # Rodada, escapada ou tráfego. O veredito de saída já se cala
+                # nesses casos; aprender com eles poria a curva da rodada no
+                # topo da lista por várias voltas.
+                continue
             contra_alvo = ca.CornerComparison(corner=cmp_.corner, lap=cmp_.lap,
-                                              ref=alvo_metrics)
+                                              ref=alvo_metrics,
+                                              track_length=self.track_length)
             cause, value = dominant_cause(contra_alvo)
             profile.observe(agora - alvo_s, cause, value)
 
@@ -528,7 +573,7 @@ class LiveCoach:
             return None
         detalhes = ", ".join(
             f"{_decimos(p.avg_loss_s)} "
-            f"{'na' if _feminino(p.label) else 'no'} {p.label}"
+            f"{ca.corner_article(p.label)} {p.label}"
             for p in piores)
         return Advice(
             key="coach_summary", severity=INFO,
@@ -565,14 +610,15 @@ class LiveCoach:
 
         distance = float(getattr(state, "distance_traveled", 0.0) or 0.0)
         if distance < self._last_distance - LAP_RESET_DROP_M:
-            self.reset_lap()
+            self._turn_lap()
         self._last_distance = distance
+        self._lap.telemetry = lap_telemetry or {}
 
         # Volta que passou pelo box é volta de saída ou de retorno: ela é
         # inteira 20 segundos mais lenta, e comentar curva a curva nela seria
         # anunciar "perdeu dois segundos" oito vezes seguidas.
         if getattr(state, "in_pit", False) or getattr(state, "in_pit_lane", False):
-            self._lap_touched_pits = True
+            self._lap.touched_pits = True
 
         if not self._can_speak(state, now, profile):
             return []
@@ -580,7 +626,7 @@ class LiveCoach:
         out: List[Advice] = []
         # A saída vem primeiro: se as duas janelas caírem no mesmo quadro, o
         # que acabou de acontecer é mais urgente que o que ainda vai acontecer.
-        adv = self._exit_verdict(distance, lap_telemetry, profile)
+        adv = self._exit_verdict(distance, profile)
         if adv is None:
             adv = self._approach_cue(state, distance, profile)
         if adv is not None:
@@ -625,20 +671,23 @@ class LiveCoach:
 
     # -- veredito na saída da curva -----------------------------------------
 
-    def _exit_verdict(self, distance: float, lap_telemetry: dict,
+    def _exit_verdict(self, distance: float,
                       profile: ModeProfile) -> Optional[Advice]:
-        if self._lap_feedback_count >= profile.max_feedback_per_lap:
-            return None
-        if self._lap_touched_pits:
-            return None
-        if not self.ref_metrics or not lap_telemetry:
+        if not self.has_reference():
             return None
 
         for i, corner in enumerate(self.corners):
-            if corner.index in self._fed_back:
+            fim = corner.end_m(self.track_length)
+            passou = ca.signed_dist_to(fim, distance, self.track_length)
+            if not (EXIT_FEEDBACK_M <= passou
+                    <= EXIT_FEEDBACK_M + TRIGGER_WINDOW_M):
                 continue
-            gatilho = corner.end_m(self.track_length) + EXIT_FEEDBACK_M
-            if not (gatilho <= distance <= gatilho + TRIGGER_WINDOW_M):
+            # Quem já cruzou a linha está ouvindo sobre a volta ANTERIOR
+            cruzou = distance < fim
+            volta = self._prev_lap if cruzou else self._lap
+            if (corner.index in volta.fed_back or volta.touched_pits
+                    or not volta.telemetry
+                    or volta.feedbacks >= profile.max_feedback_per_lap):
                 continue
 
             perfil = self.profiles.get(corner.index)
@@ -648,15 +697,16 @@ class LiveCoach:
             alvo = (perfil.target_metrics
                     if perfil is not None and perfil.target_metrics is not None
                     else self.ref_metrics.get(corner.index))
+            volta.fed_back.add(corner.index)
             if alvo is None or alvo.section_time is None:
-                self._fed_back.add(corner.index)
                 continue
             ref = alvo
 
             de, ate = ca.search_bounds(self.corners, i, self.track_length)
-            agora = ca.analyze_corner(lap_telemetry, corner, self.track_length,
-                                      search_from_m=de, search_to_m=ate)
-            self._fed_back.add(corner.index)
+            agora = ca.analyze_corner(
+                volta.telemetry, corner, self.track_length,
+                search_from_m=de, search_to_m=ate,
+                previous=None if cruzou else self._prev_lap.telemetry)
             if agora.section_time is None:
                 continue
 
@@ -669,13 +719,15 @@ class LiveCoach:
                 continue
 
             if delta >= EXIT_LOSS_S:
-                cmp_ = ca.CornerComparison(corner=corner, lap=agora, ref=ref)
-                causa, valor = dominant_cause(cmp_)
+                cmp_ = ca.CornerComparison(corner=corner, lap=agora, ref=ref,
+                                           track_length=self.track_length)
+                causa, _ = dominant_cause(cmp_)
                 sufixo = _CAUSE_EXIT.get(causa, "")
-                texto = f"Perdeu {_decimos(delta)} na {nome}"
+                texto = (f"Perdeu {_decimos(delta)} "
+                         f"{ca.corner_article(nome)} {nome}")
                 if sufixo:
                     texto += f", {sufixo}"
-                self._lap_feedback_count += 1
+                volta.feedbacks += 1
                 return Advice(
                     key=f"coach_exit:{corner.index}",
                     severity=ATTENTION if delta >= 0.20 else INFO,
@@ -690,10 +742,11 @@ class LiveCoach:
                 # sempre foi boa vira ruído em duas voltas.
                 if perfil is None or perfil.avg_loss_s <= 0.0:
                     continue
-                self._lap_feedback_count += 1
+                volta.feedbacks += 1
                 return Advice(
                     key=f"coach_ok:{corner.index}", severity=INFO,
-                    text=f"Isso! {_decimos(delta)} a mais na {nome}",
+                    text=(f"Isso! {_decimos(delta)} a mais "
+                          f"{ca.corner_article(nome)} {nome}"),
                     detail=(f"{delta:+.3f}s na curva"
                             + (f" ({proprio})" if proprio else "")),
                     corner=corner.index, kind="live", time_at_stake=abs(delta),
@@ -704,9 +757,6 @@ class LiveCoach:
 
     def _approach_cue(self, state, distance: float,
                       profile: ModeProfile) -> Optional[Advice]:
-        if self._lap_cue_count >= profile.max_cues_per_lap:
-            return None
-
         alvos = [p for p in self.problem_corners()
                  if p.avg_loss_s >= profile.min_loss_s]
         if not alvos:
@@ -719,8 +769,6 @@ class LiveCoach:
         minima = max(APPROACH_MIN_M, velocidade_ms * APPROACH_LEAD_S)
 
         for perfil in alvos:
-            if perfil.index in self._cued:
-                continue
             corner = self._corner_by_index(perfil.index)
             if corner is None:
                 continue
@@ -736,22 +784,41 @@ class LiveCoach:
                     break
             if ponto is None:
                 ponto = corner.start_m(self.track_length)
-            inicio = ponto - APPROACH_MAX_M
-            fim = ponto - minima
-            if fim <= inicio or not (inicio <= distance <= fim):
+            falta = ca.signed_dist_to(distance, ponto, self.track_length)
+            if falta < minima:
                 continue
-            # Dentro da janela, espera o momento em que faltam ~3 s de pista
-            # para a freada. Se o carro estiver ocupado (freando, virando) em
-            # todo esse trecho, a dica simplesmente não sai nesta volta —
-            # melhor calar do que falar em cima da freada.
-            if (ponto - distance) / velocidade_ms > APPROACH_PREFERRED_LEAD_S:
+            # A freada da Curva 1 pode estar do outro lado da linha: a dica sai
+            # agora, mas pertence à volta que vai começar.
+            volta = self._next_lap if ponto < distance else self._lap
+            if (perfil.index in volta.cued
+                    or volta.cues >= profile.max_cues_per_lap):
+                continue
+            # Volta de saída do box não tem ritmo nenhum a cobrar. A dica para
+            # a volta lançada que vem em seguida, essa sim, vale.
+            if volta.touched_pits:
                 continue
 
-            self._cued.add(perfil.index)
-            self._lap_cue_count += 1
             nome = ca.corner_label(corner)
             texto = _cue_text(nome, perfil)
-            origem = "histórico" if perfil.seeded and perfil.samples == 0                 else f"{perfil.samples} volta(s)"
+            segundos = falta / velocidade_ms
+            if segundos < _speech_s(texto):
+                # A brecha apareceu tarde: a versão curta ainda termina antes
+                # da freada, a completa seria ouvida em cima dela.
+                texto = _cue_text(nome, perfil, curta=True)
+            # Espera o momento em que falta, de pista, o tempo de ouvir a frase
+            # e reagir a ela. Se o carro estiver ocupado (freando, virando) em
+            # todo esse trecho, a dica simplesmente não sai nesta volta —
+            # melhor calar do que falar em cima da freada.
+            antecedencia = max(APPROACH_PREFERRED_LEAD_S,
+                               _speech_s(texto) + APPROACH_LEAD_S)
+            if (segundos > antecedencia
+                    or falta > max(APPROACH_MAX_M, velocidade_ms * antecedencia)):
+                continue
+
+            volta.cued.add(perfil.index)
+            volta.cues += 1
+            origem = ("histórico" if perfil.seeded and perfil.samples == 0
+                      else f"{perfil.samples} volta(s)")
             return Advice(
                 key=f"coach_cue:{corner.index}", severity=INFO, text=texto,
                 detail=f"média {perfil.avg_loss_s:+.3f}s em {origem}",
@@ -775,45 +842,40 @@ _CAUSE_EXIT = {
 }
 
 
-#: O artigo do nome da curva vive em corner_analysis, junto com o resto do
-#: vocabulário de localização: o coach e o balanço de fim de volta falam das
-#: MESMAS curvas, e duas heurísticas de gênero separadas acabariam
-#: divergindo ("na Ferradura" aqui, "no Ferradura" lá).
-_feminino = ca.is_feminine
-
-
-def _cue_text(nome: str, perfil: CornerProfile) -> str:
+def _cue_text(nome: str, perfil: CornerProfile, curta: bool = False) -> str:
     """
     A frase da aproximação. Uma ordem só, com o número junto quando ele ajuda.
 
     Sem número o piloto não sabe quanto mexer; com número demais ele para de
     ouvir. Metros na freada (dá para enxergar na pista) e "mais velocidade" no
     ápice (onde metro nenhum ajudaria). Quando o piloto insiste no mesmo erro
-    por várias voltas, a fala fica mais específica para ajudá-lo a corrigir.
+    por várias voltas, a fala fica mais específica para ajudá-lo a corrigir —
+    a não ser que `curta` peça só a ordem, por falta de tempo até a freada.
     """
     metros = int(round(perfil.cause_value))
+    insistencia = 0 if curta else perfil.streak
     if perfil.cause == CAUSE_BRAKE_EARLY:
-        if perfil.streak >= 3:
+        if insistencia >= 3:
             return f"{nome} insistindo: atrasa a freada uns {metros} metros, estica a reta e faz trail braking"
-        if perfil.streak == 2:
+        if insistencia == 2:
             return f"{nome} de novo: atrasa a freada uns {metros} metros, confia no freio"
         return f"{nome} chegando: atrasa a freada uns {metros} metros"
     if perfil.cause == CAUSE_BRAKE_LATE:
-        if perfil.streak >= 3:
+        if insistencia >= 3:
             return f"{nome} insistindo: antecipa a freada uns {metros} metros, prioriza a linha interna"
-        if perfil.streak == 2:
+        if insistencia == 2:
             return f"{nome} de novo: antecipa a freada uns {metros} metros pra não espalhar"
         return f"{nome} chegando: antecipa a freada uns {metros} metros"
     if perfil.cause == CAUSE_VMIN:
-        if perfil.streak >= 3:
+        if insistencia >= 3:
             return f"{nome} insistindo: mais velocidade no ápice, solta o freio e deixa rolar no miolo"
-        if perfil.streak == 2:
+        if insistencia == 2:
             return f"{nome} de novo: mais velocidade no ápice, solta o freio mais cedo"
         return f"{nome} chegando: mais velocidade no ápice"
     if perfil.cause == CAUSE_THROTTLE:
-        if perfil.streak >= 3:
+        if insistencia >= 3:
             return f"{nome} insistindo: abre o gás mais cedo na saída pra embalar a reta"
-        if perfil.streak == 2:
+        if insistencia == 2:
             return f"{nome} de novo: abre o gás mais cedo, desenrola o volante no ápice"
         return f"{nome} chegando: abre o gás mais cedo na saída"
     return f"{nome} chegando: foco aqui, {_decimos(perfil.avg_loss_s)} em jogo"

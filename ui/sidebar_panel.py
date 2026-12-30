@@ -110,8 +110,8 @@ class SidebarPanel(QWidget):
 
     def update_panel(self, state: TelemetryState):
         if not state.is_connected:
-            self._conn_dot.setStyleSheet(
-                f"color: {T.BAD}; background: transparent; border: none;")
+            T.set_style(
+                self._conn_dot, f"color: {T.BAD}; background: transparent; border: none;")
             self._conn_label.setText("AGUARDANDO O ASSETTO CORSA")
             return
 
@@ -122,7 +122,7 @@ class SidebarPanel(QWidget):
             dot, txt = T.CH_SPEED, "REPLAY"
         else:
             dot, txt = T.OK, "AO VIVO"
-        self._conn_dot.setStyleSheet(f"color: {dot}; background: transparent; border: none;")
+        T.set_style(self._conn_dot, f"color: {dot}; background: transparent; border: none;")
         self._conn_label.setText(txt)
 
         # Pista / Carro

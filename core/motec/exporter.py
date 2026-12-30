@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import datetime
 import os
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from ..lap_library import read_json_file
 from .channel_mapping import TARGET_FREQ_HZ, map_telemetry_to_motec_channels
@@ -170,62 +170,86 @@ class MotecExporter:
     def _convert_state_sequence(
         self, states: Sequence[Any]
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Converte uma sequência de objetos TelemetryState em dicionário de colunas."""
+        """
+        Converte uma sequência de amostras em dicionário de colunas.
+
+        Cada amostra pode ser um TelemetryState ou um dict, com os nomes do
+        TelemetryState (`speed_kmh`) ou os do catálogo (`speed`). Canal que
+        NENHUMA amostra trouxe não sai na lista: quem escreve o arquivo sabe
+        lidar com canal ausente, e valor inventado passaria por medido.
+        """
         if not states:
             return {}, {}
 
-        telemetry: Dict[str, List[Any]] = {
-            "times": [], "distance": [], "speed": [], "gas": [], "brake": [],
-            "steer": [], "gear": [], "rpm": [], "g_lat": [], "g_lon": [],
-            "g_vert": [], "abs_intervention": [], "tc_intervention": [],
-            "car_x": [], "car_z": [],
-            "tyre_pressure_fl": [], "tyre_pressure_fr": [], "tyre_pressure_rl": [], "tyre_pressure_rr": [],
-            "tyre_temp_fl": [], "tyre_temp_fr": [], "tyre_temp_rl": [], "tyre_temp_rr": [],
+        def campo(amostra: Any, *nomes: str) -> Any:
+            for nome in nomes:
+                valor = (amostra.get(nome) if isinstance(amostra, dict)
+                         else getattr(amostra, nome, None))
+                if valor is not None:
+                    return valor
+            return None
+
+        # canal de saída -> (nomes na amostra, valor quando só ESTA amostra falta)
+        colunas = {
+            "distance": (("distance_traveled", "distance"), None),
+            "speed": (("speed_kmh", "speed"), 0.0),
+            "gas": (("gas", "throttle"), 0.0),
+            "brake": (("brake",), 0.0),
+            "clutch": (("clutch",), 0.0),
+            "steer": (("steer_angle", "steer"), 0.0),
+            "gear": (("gear",), 1),
+            "rpm": (("rpm",), 0.0),
+            "g_lat": (("g_lat",), 0.0),
+            "g_lon": (("g_lon",), 0.0),
+            "g_vert": (("g_vert",), 1.0),
+            "abs_intervention": (("abs_intervention",), 0.0),
+            "tc_intervention": (("tc_intervention",), 0.0),
+            "fuel": (("fuel",), 0.0),
+            "car_x": (("car_x",), 0.0),
+            "car_z": (("car_z",), 0.0),
         }
+        telemetry: Dict[str, List[Any]] = {}
+        for canal, (nomes, padrao) in colunas.items():
+            valores = [campo(s, *nomes) for s in states]
+            if all(v is None for v in valores):
+                continue
+            ultimo = padrao
+            serie = []
+            for v in valores:
+                ultimo = v if v is not None else ultimo
+                serie.append(ultimo if ultimo is not None else 0.0)
+            telemetry[canal] = serie
+
+        # Tempo: o da própria amostra quando todas trazem; senão, assume que
+        # vieram na frequência alvo.
+        tempos = [campo(s, "time", "times") for s in states]
+        if all(isinstance(t, (int, float)) for t in tempos):
+            telemetry["times"] = [float(t) for t in tempos]
+        else:
+            telemetry["times"] = [i / self.target_freq for i in range(len(states))]
+
+        for canal, nomes in (("tyre_press", ("tyre_pressure", "tyre_press")),
+                             ("tyre_temp", ("tyre_temp",)),
+                             ("tyre_wear", ("tyre_wear",))):
+            for i, roda in enumerate(("fl", "fr", "rl", "rr")):
+                serie = []
+                for s in states:
+                    grupo = campo(s, *nomes)
+                    if isinstance(grupo, (list, tuple)) and len(grupo) == 4:
+                        serie.append(grupo[i])
+                    else:
+                        serie.append(campo(s, *(f"{n}_{roda}" for n in nomes)))
+                if all(v is not None for v in serie):
+                    telemetry[f"{canal}_{roda}"] = serie
 
         first = states[0]
         meta: Dict[str, Any] = {
-            "track": getattr(first, "track_name", ""),
-            "car": getattr(first, "car_name", ""),
-            "player_name": getattr(first, "player_name", ""),
-            "session_type": getattr(first, "session_type", ""),
-            "lap_number": getattr(first, "lap_number", 1),
+            "track": campo(first, "track_name", "track") or "",
+            "car": campo(first, "car_name", "car") or "",
+            "player_name": campo(first, "player_name", "driver") or "",
+            "session_type": campo(first, "session_type") or "",
+            "lap_number": campo(first, "lap_number") or 1,
         }
-
-        t_cur = 0.0
-        for i, s in enumerate(states):
-            # Se tiver tempo decorrido ou simula a 60 Hz
-            t_cur += 1.0 / self.target_freq
-            telemetry["times"].append(t_cur)
-            telemetry["distance"].append(getattr(s, "distance_traveled", float(i)))
-            telemetry["speed"].append(getattr(s, "speed_kmh", 0.0))
-            telemetry["gas"].append(getattr(s, "gas", 0.0))
-            telemetry["brake"].append(getattr(s, "brake", 0.0))
-            telemetry["steer"].append(getattr(s, "steer_angle", 0.0))
-            telemetry["gear"].append(getattr(s, "gear", 1))
-            telemetry["rpm"].append(getattr(s, "rpm", 0.0))
-            telemetry["g_lat"].append(getattr(s, "g_lat", 0.0))
-            telemetry["g_lon"].append(getattr(s, "g_lon", 0.0))
-            telemetry["g_vert"].append(getattr(s, "g_vert", 1.0))
-            telemetry["abs_intervention"].append(getattr(s, "abs_intervention", 0.0))
-            telemetry["tc_intervention"].append(getattr(s, "tc_intervention", 0.0))
-            telemetry["car_x"].append(getattr(s, "car_x", 0.0))
-            telemetry["car_z"].append(getattr(s, "car_z", 0.0))
-
-            tp = getattr(s, "tyre_pressure", [26.0, 26.0, 25.0, 25.0])
-            if len(tp) >= 4:
-                telemetry["tyre_pressure_fl"].append(tp[0])
-                telemetry["tyre_pressure_fr"].append(tp[1])
-                telemetry["tyre_pressure_rl"].append(tp[2])
-                telemetry["tyre_pressure_rr"].append(tp[3])
-
-            tt = getattr(s, "tyre_temp", [85.0, 85.0, 83.0, 83.0])
-            if len(tt) >= 4:
-                telemetry["tyre_temp_fl"].append(tt[0])
-                telemetry["tyre_temp_fr"].append(tt[1])
-                telemetry["tyre_temp_rl"].append(tt[2])
-                telemetry["tyre_temp_rr"].append(tt[3])
-
         return telemetry, meta
 
 

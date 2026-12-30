@@ -27,9 +27,46 @@ def _resample_linear(t_orig: np.ndarray, y_orig: np.ndarray, t_target: np.ndarra
 
 
 def _resample_step(t_orig: np.ndarray, y_orig: np.ndarray, t_target: np.ndarray) -> np.ndarray:
-    """Reamostra canais discretos (ex.: marchas, setores) com arredondamento."""
-    arr = _resample_linear(t_orig, y_orig, t_target)
-    return np.round(arr).astype(np.float32)
+    """
+    Reamostra canais discretos (marcha, setor) mantendo o último valor lido.
+
+    Interpolar e arredondar inventa valor: numa redução de 5ª para 2ª o carro
+    "passava" por 4ª e 3ª que nunca foram engatadas.
+    """
+    if len(t_orig) == 0:
+        return np.zeros_like(t_target, dtype=np.float32)
+    # A folga evita que o arredondamento do tempo empurre a troca um quadro
+    idx = np.searchsorted(t_orig, t_target + 1e-6, side="right") - 1
+    return np.asarray(y_orig, dtype=np.float32)[np.clip(idx, 0, len(t_orig) - 1)]
+
+
+def _has_series(val: Any) -> bool:
+    return isinstance(val, (list, tuple, np.ndarray)) and len(val) > 0
+
+
+def _find_channel_series(
+    telemetry: Dict[str, Any],
+    keys: Sequence[str],
+    n_samples: int,
+) -> Optional[np.ndarray]:
+    """A primeira série legível entre as chaves dadas, ou None."""
+    for key in keys:
+        val = telemetry.get(key)
+        if not _has_series(val):
+            continue
+        try:
+            arr = np.array(val, dtype=np.float32)
+        except (TypeError, ValueError):
+            continue
+        if arr.ndim != 1:
+            continue
+        if len(arr) == n_samples:
+            return arr
+        # Comprimento diferente: interpola para o comprimento base
+        orig_idx = np.linspace(0, 1, len(arr))
+        base_idx = np.linspace(0, 1, n_samples)
+        return np.interp(base_idx, orig_idx, arr).astype(np.float32)
+    return None
 
 
 def _extract_channel_series(
@@ -39,22 +76,10 @@ def _extract_channel_series(
     default_val: float = 0.0,
 ) -> np.ndarray:
     """Extrai uma série numérica procurando por chaves alternativas."""
-    for key in keys:
-        if key in telemetry and telemetry[key]:
-            val = telemetry[key]
-            if isinstance(val, (list, tuple, np.ndarray)) and len(val) > 0:
-                try:
-                    arr = np.array(val, dtype=np.float32)
-                    if len(arr) == n_samples:
-                        return arr
-                    elif len(arr) > 0:
-                        # Se tiver comprimento diferente, interpola para o comprimento base
-                        orig_idx = np.linspace(0, 1, len(arr))
-                        base_idx = np.linspace(0, 1, n_samples)
-                        return np.interp(base_idx, orig_idx, arr).astype(np.float32)
-                except Exception:
-                    pass
-    return np.full(n_samples, default_val, dtype=np.float32)
+    arr = _find_channel_series(telemetry, keys, n_samples)
+    if arr is None:
+        return np.full(n_samples, default_val, dtype=np.float32)
+    return arr
 
 
 def _convert_ac_gear(gear_raw: np.ndarray) -> np.ndarray:
@@ -65,22 +90,11 @@ def _convert_ac_gear(gear_raw: np.ndarray) -> np.ndarray:
     """
     if len(gear_raw) == 0:
         return gear_raw
-    out = np.zeros_like(gear_raw, dtype=np.float32)
+    gears = np.round(gear_raw).astype(np.float32)
     # Se já tem valores negativos, já está no formato padrão
-    if np.any(gear_raw < 0):
-        return np.round(gear_raw).astype(np.float32)
-    # Se tiver valores >= 2 ou 1
-    for i, g in enumerate(gear_raw):
-        val = int(round(g))
-        if val >= 2:
-            out[i] = float(val - 1)
-        elif val == 1:
-            out[i] = 0.0
-        elif val == 0:
-            out[i] = -1.0
-        else:
-            out[i] = float(val)
-    return out
+    if np.any(gears < 0):
+        return gears
+    return gears - 1.0
 
 
 def map_telemetry_to_motec_channels(
@@ -95,13 +109,15 @@ def map_telemetry_to_motec_channels(
     :return: Tupla contendo (lista de ChannelData, duração total em segundos).
     """
     # 1. Obter e normalizar o tempo da volta
-    times_raw = telemetry.get("times") or []
+    times_raw = telemetry.get("times")
+    if not _has_series(times_raw):
+        times_raw = []
     if len(times_raw) < 2:
-        # Se não houver série de tempo, cria uma a partir de 'distance' ou gera mock
+        # Sem série de tempo: assume amostras igualmente espaçadas na frequência alvo
         n_pts = max(len(telemetry.get("speed") or []), len(telemetry.get("distance") or []), 10)
-        t_orig = np.linspace(0.0, float(n_pts) / freq, n_pts, dtype=np.float32)
+        t_orig = np.arange(n_pts, dtype=np.float64) / freq
     else:
-        t_orig = np.array(times_raw, dtype=np.float32)
+        t_orig = np.array(times_raw, dtype=np.float64)
         t_orig = t_orig - t_orig[0]  # Garante início em 0.0
 
     total_duration_s = float(t_orig[-1]) if len(t_orig) > 1 else 1.0
@@ -110,7 +126,7 @@ def map_telemetry_to_motec_channels(
 
     # 2. Criar grade de tempo uniforme a 60 Hz
     num_target_samples = max(2, int(round(total_duration_s * freq)) + 1)
-    t_target = np.linspace(0.0, total_duration_s, num_target_samples, dtype=np.float32)
+    t_target = np.linspace(0.0, total_duration_s, num_target_samples)
     n_orig = len(t_orig)
 
     # 3. Extrair canais da telemetria de entrada
@@ -122,7 +138,6 @@ def map_telemetry_to_motec_channels(
     rpm_raw = _extract_channel_series(telemetry, ["rpm"], n_orig, 0.0)
     glat_raw = _extract_channel_series(telemetry, ["g_lat", "lat_g"], n_orig, 0.0)
     glon_raw = _extract_channel_series(telemetry, ["g_lon", "g_long", "lon_g"], n_orig, 0.0)
-    gvert_raw = _extract_channel_series(telemetry, ["g_vert", "vert_g"], n_orig, 1.0)
     abs_raw = _extract_channel_series(telemetry, ["abs_intervention", "abs_active"], n_orig, 0.0)
     tc_raw = _extract_channel_series(telemetry, ["tc_intervention", "tc_active"], n_orig, 0.0)
     dist_raw = _extract_channel_series(telemetry, ["distance", "distance_traveled"], n_orig, 0.0)
@@ -164,31 +179,7 @@ def map_telemetry_to_motec_channels(
     else:
         glon_60 = _resample_linear(t_orig, glon_raw, t_target)
 
-    gvert_60 = _resample_linear(t_orig, gvert_raw, t_target)
-
-    # 4. Pneus: Pressões e Temperaturas
-    # Podem vir como arrays individuais, listas de 4 rodas, ou padrão
-    tyre_press_fl = _extract_tyre_wheel(telemetry, "tyre_pressure", "tyre_press_fl", 0, n_orig, 26.5)
-    tyre_press_fr = _extract_tyre_wheel(telemetry, "tyre_pressure", "tyre_press_fr", 1, n_orig, 26.5)
-    tyre_press_rl = _extract_tyre_wheel(telemetry, "tyre_pressure", "tyre_press_rl", 2, n_orig, 25.5)
-    tyre_press_rr = _extract_tyre_wheel(telemetry, "tyre_pressure", "tyre_press_rr", 3, n_orig, 25.5)
-
-    tyre_temp_fl = _extract_tyre_wheel(telemetry, "tyre_temp", "tyre_temp_fl", 0, n_orig, 85.0)
-    tyre_temp_fr = _extract_tyre_wheel(telemetry, "tyre_temp", "tyre_temp_fr", 1, n_orig, 85.0)
-    tyre_temp_rl = _extract_tyre_wheel(telemetry, "tyre_temp", "tyre_temp_rl", 2, n_orig, 83.0)
-    tyre_temp_rr = _extract_tyre_wheel(telemetry, "tyre_temp", "tyre_temp_rr", 3, n_orig, 83.0)
-
-    p_fl_60 = _resample_linear(t_orig, tyre_press_fl, t_target)
-    p_fr_60 = _resample_linear(t_orig, tyre_press_fr, t_target)
-    p_rl_60 = _resample_linear(t_orig, tyre_press_rl, t_target)
-    p_rr_60 = _resample_linear(t_orig, tyre_press_rr, t_target)
-
-    t_fl_60 = _resample_linear(t_orig, tyre_temp_fl, t_target)
-    t_fr_60 = _resample_linear(t_orig, tyre_temp_fr, t_target)
-    t_rl_60 = _resample_linear(t_orig, tyre_temp_rl, t_target)
-    t_rr_60 = _resample_linear(t_orig, tyre_temp_rr, t_target)
-
-    # 5. Montar lista estruturada de canais MoTeC
+    # 4. Montar lista estruturada de canais MoTeC
     channels: List[ChannelData] = [
         ChannelData("Speed", "Speed", "km/h", speed_60, int(freq)),
         ChannelData("Throttle", "Thr", "%", gas_60, int(freq)),
@@ -198,50 +189,69 @@ def map_telemetry_to_motec_channels(
         ChannelData("RPM", "RPM", "rpm", rpm_60, int(freq)),
         ChannelData("G_Lat", "GLat", "G", glat_60, int(freq)),
         ChannelData("G_Long", "GLong", "G", glon_60, int(freq)),
-        ChannelData("G_Vert", "GVert", "G", gvert_60, int(freq)),
         ChannelData("ABS_Active", "ABS", "%", abs_60, int(freq)),
         ChannelData("TC_Active", "TC", "%", tc_60, int(freq)),
-        ChannelData("Tyre_Press_FL", "P_FL", "psi", p_fl_60, int(freq)),
-        ChannelData("Tyre_Press_FR", "P_FR", "psi", p_fr_60, int(freq)),
-        ChannelData("Tyre_Press_RL", "P_RL", "psi", p_rl_60, int(freq)),
-        ChannelData("Tyre_Press_RR", "P_RR", "psi", p_rr_60, int(freq)),
-        ChannelData("Tyre_Temp_FL", "T_FL", "C", t_fl_60, int(freq)),
-        ChannelData("Tyre_Temp_FR", "T_FR", "C", t_fr_60, int(freq)),
-        ChannelData("Tyre_Temp_RL", "T_RL", "C", t_rl_60, int(freq)),
-        ChannelData("Tyre_Temp_RR", "T_RR", "C", t_rr_60, int(freq)),
         ChannelData("Distance", "Dist", "m", dist_60, int(freq)),
         ChannelData("Lap_Time", "Time", "s", t_target, int(freq)),
     ]
 
-    # Canais de coordenadas X e Z (se presentes)
-    if "car_x" in telemetry and telemetry["car_x"]:
-        car_x = _extract_channel_series(telemetry, ["car_x"], n_orig, 0.0)
-        channels.append(ChannelData("Car_X", "CarX", "m", _resample_linear(t_orig, car_x, t_target), int(freq)))
-    if "car_z" in telemetry and telemetry["car_z"]:
-        car_z = _extract_channel_series(telemetry, ["car_z"], n_orig, 0.0)
-        channels.append(ChannelData("Car_Z", "CarZ", "m", _resample_linear(t_orig, car_z, t_target), int(freq)))
+    # 5. Canais que só entram quando foram MEDIDOS. Um "85 °C" constante no lugar
+    # do que faltou é indistinguível de dado de verdade dentro do i2 — e é com
+    # ele que se acerta pressão e câmbagem.
+    def add_if_present(name: str, short: str, unit: str,
+                       series: Optional[np.ndarray], escala: float = 1.0) -> None:
+        if series is not None:
+            channels.append(ChannelData(
+                name, short, unit,
+                _resample_linear(t_orig, series * escala, t_target), int(freq)))
+
+    def measured(*keys: str) -> Optional[np.ndarray]:
+        return _find_channel_series(telemetry, keys, n_orig)
+
+    add_if_present("G_Vert", "GVert", "G", measured("g_vert", "vert_g"))
+    add_if_present("Clutch", "Cltch", "%", measured("clutch"), 100.0)
+    add_if_present("Fuel_Level", "Fuel", "l", measured("fuel"))
+    for nome, curto, unidade, grupos in _TYRE_GROUPS:
+        for idx, roda in enumerate(_WHEELS):
+            add_if_present(f"{nome}_{roda}", f"{curto}_{roda}", unidade,
+                           _extract_tyre_wheel(telemetry, grupos, idx, n_orig))
+    add_if_present("Car_X", "CarX", "m", measured("car_x"))
+    add_if_present("Car_Z", "CarZ", "m", measured("car_z"))
 
     return channels, total_duration_s
 
 
+_WHEELS = ("FL", "FR", "RL", "RR")
+
+#: Canal MoTeC -> prefixos das nossas chaves. O catálogo grava `tyre_press_*`;
+#: `tyre_pressure_*` é como o TelemetryState chama o mesmo dado.
+_TYRE_GROUPS = (
+    ("Tyre_Press", "P", "psi", ("tyre_press", "tyre_pressure")),
+    ("Tyre_Temp", "T", "C", ("tyre_temp",)),
+    ("Tyre_Wear", "W", "%", ("tyre_wear",)),
+)
+
+
 def _extract_tyre_wheel(
     telemetry: Dict[str, Any],
-    group_key: str,
-    wheel_key: str,
+    group_keys: Sequence[str],
     wheel_idx: int,
     n_samples: int,
-    default_val: float,
-) -> np.ndarray:
-    """Extrai canal de uma roda específica [0=FL, 1=FR, 2=RL, 3=RR]."""
-    if wheel_key in telemetry and telemetry[wheel_key]:
-        return _extract_channel_series(telemetry, [wheel_key], n_samples, default_val)
-    if group_key in telemetry and telemetry[group_key]:
-        val = telemetry[group_key]
-        if isinstance(val, (list, tuple)) and len(val) > 0:
-            # Caso 1: lista de 4 floats (valor constante da volta)
-            if len(val) == 4 and isinstance(val[wheel_idx], (int, float)):
-                return np.full(n_samples, float(val[wheel_idx]), dtype=np.float32)
-            # Caso 2: lista de listas ou array 2D
-            if len(val) == n_samples and isinstance(val[0], (list, tuple)) and len(val[0]) > wheel_idx:
-                return np.array([row[wheel_idx] for row in val], dtype=np.float32)
-    return np.full(n_samples, default_val, dtype=np.float32)
+) -> Optional[np.ndarray]:
+    """Canal de uma roda [0=FL, 1=FR, 2=RL, 3=RR], ou None se não foi medido."""
+    roda = _WHEELS[wheel_idx].lower()
+    serie = _find_channel_series(
+        telemetry, [f"{g}_{roda}" for g in group_keys], n_samples)
+    if serie is not None:
+        return serie
+    for group in group_keys:
+        val = telemetry.get(group)
+        if not _has_series(val):
+            continue
+        # Caso 1: lista de 4 floats (valor constante da volta)
+        if len(val) == 4 and isinstance(val[wheel_idx], (int, float)):
+            return np.full(n_samples, float(val[wheel_idx]), dtype=np.float32)
+        # Caso 2: uma lista de 4 rodas por amostra
+        if len(val) == n_samples and _has_series(val[0]) and len(val[0]) > wheel_idx:
+            return np.array([row[wheel_idx] for row in val], dtype=np.float32)
+    return None

@@ -288,9 +288,16 @@ try:
                for p in cockpit.coach.profiles.values()
                if p.target_section_s is not None][:4]))
     perfil_ferradura = cockpit.coach.profiles.get(5)
+    # A causa é a da última passagem: some quando a curva acabou de sair boa, e
+    # é por isso que se cobra o que foi DITO nas voltas em que ela saiu ruim.
+    motivos = [a.text for _, a in cockpit.said_coach
+               if a.key == "coach_cue:5" and "em jogo" not in a.text]
     check("T1: o coach sabe POR QUE se perde na Ferradura",
-          perfil_ferradura is not None and perfil_ferradura.cause != "",
-          f"causa={perfil_ferradura.cause if perfil_ferradura else None}")
+          perfil_ferradura is not None and len(motivos) >= 1
+          and (perfil_ferradura.cause != "") == (perfil_ferradura.streak > 0),
+          f"disse {motivos}; última passagem "
+          f"{perfil_ferradura.last_loss_s if perfil_ferradura else 0:+.3f}s, "
+          f"causa={perfil_ferradura.cause if perfil_ferradura else None!r}")
     # O perfil é mutado NO LUGAR volta após volta: para comparar antes e
     # depois é preciso guardar o número, não o objeto.
     media_ferradura_t1 = perfil_ferradura.avg_loss_s if perfil_ferradura else 0.0

@@ -5,8 +5,10 @@ alimenta o painel **Curva a curva** do dashboard.
 
 ## Qual arquivo é usado
 
-O nome do arquivo é o slug do nome da pista (minúsculas, tudo que não é letra
-ou número virando `_`). Para `Autodromo Jose Carlos Pace`:
+O nome do arquivo é o slug do nome da pista: minúsculas, sem acentos, sem o
+prefixo `ks_` das pistas da Kunos, e tudo que não é letra ou número virando `_`.
+`ks_silverstone` e `Silverstone` são o mesmo arquivo. Para
+`Autódromo José Carlos Pace`:
 
 | Arquivo | Origem | Prioridade |
 |---|---|---|
@@ -15,6 +17,14 @@ ou número virando `_`). Para `Autodromo Jose Carlos Pace`:
 
 Se a pista não tem nenhum dos dois, o app detecta as curvas na primeira volta
 válida e grava o `.auto.json` — assim a numeração não muda de volta para volta.
+O manual vence sempre: arquivos com nomes antigos (`ks_<pista>.json`, ou com o
+acento virando `_`) continuam sendo lidos, e todos os manuais são tentados antes
+de qualquer `.auto.json`. Interlagos tem vários nomes no jogo e um arquivo só,
+o `interlagos.json`.
+
+Os `*_mock.json` são da pista do simulador interno (`mock`) e nunca servem de
+mapa para uma pista de verdade.
+
 Para ajustar, **renomeie o `.auto.json` removendo o `.auto`**, dê nomes de
 verdade às curvas e ele passa a ser o mapeamento manual (que sempre vence).
 
@@ -41,5 +51,7 @@ ignoradas em silêncio: uma linha torta não derruba o dashboard.
 
 ## Onde as métricas são calculadas
 
-`core/corner_analysis.py`. Os limiares (10% de freio, 100% de acelerador,
+`core/corner_analysis.py`. Os limiares (10% de freio, acelerador a fundo,
 0.4 g de detecção, janelas de busca) estão no topo do módulo, todos nomeados.
+"A fundo" é relativo ao pedal: conta a partir do que o seu acelerador alcança na
+volta, então um pedal que só chega a 96% não fica sem ponto de aceleração.

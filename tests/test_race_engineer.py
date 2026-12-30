@@ -1419,7 +1419,148 @@ def test_curva_sem_nome_nao_repete_o_rotulo_no_detalhe():
     return f"detalhe: {alvo[0].detail}"
 
 
+def test_live_agravou_nao_espera():
+    """
+    "Esquentando" dito há cinco segundos não engole "superaquecido".
+
+    O tempo de espera era um só por pneu: o recado crítico, que é o que faz o
+    piloto agir, ficava preso atrás do aviso brando por até 25 segundos.
+    """
+    eng = RaceEngineer()
+
+    def pneu(temp, now):
+        adv = eng.analyze_live(state(tyre_temp=[temp, 85.0, 85.0, 85.0]), now)
+        return [a.severity for a in por_chave(adv, "tyre_hot:0")]
+
+    assert pneu(106.0, 10.0) == [ATTENTION]
+    assert pneu(116.0, 15.0) == [CRITICAL], "o crítico ficou preso na espera"
+    assert pneu(117.0, 16.0) == [], "crítico repetido espera a sua vez"
+    assert pneu(106.0, 17.0) == [], "e o brando não volta logo depois dele"
+
+    adv = eng.analyze_live(state(fuel_laps_remaining=1.5), now=100.0)
+    assert por_chave(adv, "fuel")[0].severity == ATTENTION
+    adv = eng.analyze_live(state(fuel_laps_remaining=0.9), now=105.0)
+    assert por_chave(adv, "fuel")[0].severity == CRITICAL, textos(adv)
+
+    eng.analyze_live(state(car_damage=45.0), now=200.0)
+    adv = eng.analyze_live(state(car_damage=52.0), now=202.0)   # piorou só 7
+    assert por_chave(adv, "damage")[0].severity == CRITICAL, textos(adv)
+    return "pneu, combustível e dano"
+
+
+def test_live_setor_engolido_pela_espera_ainda_e_dito():
+    eng = RaceEngineer()
+    assert por_chave(eng.analyze_live(state(s1_delta=0.20), 10.0), "sector")
+    eng.analyze_live(state(s1_delta=0.0), 11.0)                 # volta nova
+    assert not por_chave(eng.analyze_live(state(s1_delta=0.40), 12.0), "sector")
+    adv = por_chave(eng.analyze_live(state(s1_delta=0.40), 13.5), "sector")
+    assert adv and "0.40" in adv[0].text, "marcou como dito o que ninguém ouviu"
+    assert not por_chave(eng.analyze_live(state(s1_delta=0.40), 60.0), "sector")
+    return adv[0].text
+
+
+def test_live_volta_invalida_nao_promete_melhor_volta():
+    kw = dict(track_position=0.96, delta_time=-0.4)
+    assert por_chave(RaceEngineer().analyze_live(state(**kw), 10.0), "best_lap")
+    adv = RaceEngineer().analyze_live(state(is_valid_lap=False, **kw), 10.0)
+    assert not por_chave(adv, "best_lap"), textos(adv)
+    return "volta com corte: silêncio"
+
+
+def test_live_combustivel_contra_o_fim_da_corrida():
+    """O tanque se mede contra o que FALTA da corrida, não contra zero."""
+    def em(autonomia, feitas, pos=0.5):
+        adv = RaceEngineer().analyze_live(
+            state(total_laps=10, completed_laps=feitas, track_position=pos,
+                  fuel_laps_remaining=autonomia), 10.0)
+        return {a.key: a for a in adv if a.key.startswith("fuel")}
+
+    # Falta 1,5 volta e o tanque dá 1,9: sobra. Antes: "combustível baixo".
+    final = em(1.9, 8)
+    assert set(final) == {"fuel_ok"}, set(final)
+    assert "até o fim" in final["fuel_ok"].text
+    # Falta meia volta e o tanque dá 0,8: também sobra
+    assert set(em(0.8, 9)) == {"fuel_ok"}
+    # Falta 1,5 e o tanque dá 1,2: não chega
+    assert set(em(1.2, 8)) == {"fuel"}
+    # Autonomia de 6 com 8,5 por fazer: nada tranquilo
+    assert em(6.0, 1) == {}, "chamou de tranquilo um tanque que não fecha"
+    return final["fuel_ok"].text
+
+
+def test_consumo_depois_da_parada():
+    eng = RaceEngineer()
+    for litros in (50.0, 48.0, 46.0, 44.0):
+        eng.register_fuel(litros)
+    # Duas voltas de box, com um pouco de gasolina a mais no meio
+    assert eng.register_fuel(41.0, pit_lap=True) is None
+    assert eng.register_fuel(40.0, pit_lap=True) is None
+    assert eng.register_fuel(38.0) is None, "somou as voltas de box no consumo"
+    assert eng._fuel_history == [2.0, 2.0, 2.0, 2.0], eng._fuel_history
+    return "2 L por volta, antes e depois da parada"
+
+
+def test_tc_soma_por_curva():
+    """
+    A curva do recado é a que mais cortou, não a do maior pico; e o corte na
+    reta é da curva que ficou PARA TRÁS, ainda que a seguinte esteja perto.
+    """
+    n = 200
+    tc = [0.0] * n
+    tc[30] = 1.0                                    # pico solto na Curva 1
+    for i in range(94, 110):                        # 2350-2725 m
+        tc[i] = 0.7
+    telem = lap_channels(n, tc_intervention=tc)     # 25 m por amostra
+    comps = [comparison(1, "A", start=0.10, end=0.20),
+             comparison(2, "B", start=0.40, end=0.50),   # 2000-2500 m
+             comparison(3, "C", start=0.57, end=0.65)]   # começa a 125 m dali
+    tc_adv = por_chave(RaceEngineer().analyze_lap(comps, lap_telemetry=telem),
+                       "lap:tc")
+    assert tc_adv[0].corner == 2, tc_adv[0].text
+    assert "na saída da Curva 2" in tc_adv[0].text, tc_adv[0].text
+    assert "94% disso na Curva 2" in tc_adv[0].detail, tc_adv[0].detail
+    return f"{tc_adv[0].text} ({tc_adv[0].detail})"
+
+
+def test_volta_e_varrida_uma_vez():
+    """Golpes de acelerador e freadas saem de uma varredura por volta."""
+    from core import driving_analysis as da
+    n = 400
+    freio = [0.8 if i % 50 < 20 else 0.0 for i in range(n)]
+    telem = lap_channels(n, brake=freio, gas=[1.0 - b for b in freio],
+                         abs_intervention=[b for b in freio])
+    contas = {"detect_punta_tacos": 0, "brake_zones": 0}
+    originais = {k: getattr(da, k) for k in contas}
+
+    def espiao(nome):
+        def f(*a, **kw):
+            contas[nome] += 1
+            return originais[nome](*a, **kw)
+        return f
+
+    for k in contas:
+        setattr(da, k, espiao(k))
+    try:
+        adv = RaceEngineer().analyze_lap([], lap_telemetry=telem)
+    finally:
+        for k, f in originais.items():
+            setattr(da, k, f)
+    assert por_chave(adv, "lap:abs"), "o cenário precisa usar as freadas"
+    assert contas == {"detect_punta_tacos": 1, "brake_zones": 1}, contas
+    return str(contas)
+
+
 for nome, fn in [
+    ("ao vivo: agravou para crítico, não espera", test_live_agravou_nao_espera),
+    ("ao vivo: setor engolido pela espera ainda é dito",
+     test_live_setor_engolido_pela_espera_ainda_e_dito),
+    ("ao vivo: volta inválida não promete melhor volta",
+     test_live_volta_invalida_nao_promete_melhor_volta),
+    ("ao vivo: combustível contra o fim da corrida",
+     test_live_combustivel_contra_o_fim_da_corrida),
+    ("consumo depois da parada", test_consumo_depois_da_parada),
+    ("TC somado por curva", test_tc_soma_por_curva),
+    ("a volta é varrida uma vez", test_volta_e_varrida_uma_vez),
     ("curva: freou antes", test_freou_antes),
     ("curva: entrou devagar no ápice", test_entrou_devagar),
     ("curva: demorou a acelerar", test_demorou_a_acelerar),

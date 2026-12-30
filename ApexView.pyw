@@ -16,7 +16,14 @@ se você sair para o menu ou fechar/reabrir o jogo.
 import argparse
 import os
 import sys
-import traceback
+
+from core.logging_setup import start_app_logging
+
+if __name__ == "__main__":
+    # Antes dos imports pesados: no pythonw, se faltar o PyQt5, é o log (e uma
+    # caixa de aviso) que diz por que a janela não abriu.
+    start_app_logging("ApexView")
+
 from PyQt5.QtWidgets import QApplication
 
 from providers.assettocorsa import AssettoCorsaTelemetryProvider
@@ -25,24 +32,6 @@ from core.engine import TelemetryEngine
 from core.config import get_config
 from ui.main_window import DashboardMainWindow
 
-
-def _install_crash_guard():
-    """
-    Rede de segurança contra travamento no meio da sessão.
-
-    O PyQt5 aborta o processo quando uma exceção escapa de um slot — ou seja,
-    um único quadro de telemetria estranho fecharia o dashboard enquanto você
-    está na pista. Com um excepthook próprio, o erro é registrado no console e
-    o app continua rodando.
-    """
-    def hook(exc_type, exc_value, exc_tb):
-        if issubclass(exc_type, KeyboardInterrupt):
-            sys.__excepthook__(exc_type, exc_value, exc_tb)
-            return
-        print("[!] Erro não tratado (o dashboard continua rodando):")
-        traceback.print_exception(exc_type, exc_value, exc_tb)
-
-    sys.excepthook = hook
 
 # --------------------------------------------------------------------------
 # Modo simulação
@@ -75,7 +64,6 @@ def _resolve_mock_mode(argv=None) -> bool:
 
 
 def main():
-    _install_crash_guard()
     app = QApplication(sys.argv)
 
     if _resolve_mock_mode():

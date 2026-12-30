@@ -29,7 +29,10 @@ from core.motec import (
     export_motec_ld,
     read_ld_file,
 )
-from core.motec.channel_mapping import _convert_ac_gear
+from core.motec.channel_mapping import (_convert_ac_gear, _resample_step,
+                                        map_telemetry_to_motec_channels)
+from core.motec.ld_writer import CHAN_SIZE, _pad_string
+from core.motec.ldx_writer import MotecLDXWriter
 from tests.weekend_sim import CAR_NAME, DriverStyle, SpeedProfile, TRACK_NAME
 
 
@@ -239,6 +242,133 @@ class TestMotecExporter(unittest.TestCase):
         converted = _convert_ac_gear(raw_ac)
         expected = np.array([-1.0, 0.0, 1.0, 2.0, 3.0], dtype=np.float32)
         np.testing.assert_array_equal(converted, expected)
+
+    @staticmethod
+    def _volta(n=120, **extra):
+        tel = {"times": [i / 60.0 for i in range(n)],
+               "distance": [i * 1.0 for i in range(n)],
+               "speed": [150.0] * n, "gas": [1.0] * n, "brake": [0.0] * n,
+               "gear": [4] * n, "rpm": [7000] * n}
+        tel.update(extra)
+        return tel
+
+    @staticmethod
+    def _canais(telemetry):
+        return {c.name: c for c in map_telemetry_to_motec_channels(telemetry)[0]}
+
+    def test_canal_que_nao_foi_medido_nao_e_inventado(self):
+        """Um "85 °C" constante no i2 é indistinguível de leitura de verdade."""
+        nomes = set(self._canais(self._volta()))
+        self.assertFalse([n for n in nomes if n.startswith("Tyre_")], nomes)
+        for ausente in ("G_Vert", "Clutch", "Fuel_Level", "Car_X", "Car_Z"):
+            self.assertNotIn(ausente, nomes)
+
+    def test_pneus_do_catalogo_chegam_ao_motec(self):
+        """O catálogo grava `tyre_press_*`; o exportador procurava outra chave."""
+        for prefixo in ("tyre_press", "tyre_pressure"):
+            tel = self._volta(fuel=[42.0] * 120)
+            for i, roda in enumerate(("fl", "fr", "rl", "rr")):
+                tel[f"{prefixo}_{roda}"] = [26.0 + i] * 120
+                tel[f"tyre_temp_{roda}"] = [80.0 + i] * 120
+                tel[f"tyre_wear_{roda}"] = [98.0 - i] * 120
+            canais = self._canais(tel)
+            for i, roda in enumerate(("FL", "FR", "RL", "RR")):
+                self.assertAlmostEqual(canais[f"Tyre_Press_{roda}"].data[60], 26.0 + i, places=3)
+                self.assertAlmostEqual(canais[f"Tyre_Temp_{roda}"].data[60], 80.0 + i, places=3)
+                self.assertAlmostEqual(canais[f"Tyre_Wear_{roda}"].data[60], 98.0 - i, places=3)
+            self.assertAlmostEqual(canais["Fuel_Level"].data[0], 42.0, places=3)
+
+    def test_reducao_nao_passa_por_marchas_que_nao_existiram(self):
+        """De 5ª para 2ª: interpolar inventava uma 4ª e uma 3ª no caminho."""
+        t = np.array([0.0, 0.1, 0.2, 0.3])
+        y = np.array([6.0, 6.0, 3.0, 3.0])
+        saida = _resample_step(t, y, np.linspace(0.0, 0.3, 19))
+        self.assertEqual(set(saida.tolist()), {6.0, 3.0})
+        self.assertEqual(saida[6], 6.0)
+        self.assertEqual(saida[11], 6.0)     # ainda antes de 0,2 s
+        self.assertEqual(saida[12], 3.0)     # em cima de 0,2 s
+
+    def test_amostras_em_dict_e_em_objeto_dao_o_mesmo(self):
+        objetos, dicts = [], []
+        for i in range(60):
+            st = TelemetryState(is_connected=True, track_name="Spa", car_name="Test")
+            st.speed_kmh, st.gear, st.gas = 100.0 + i, 4, 0.5
+            st.distance_traveled, st.tyre_pressure = i * 2.0, [26.0, 26.1, 26.2, 26.3]
+            objetos.append(st)
+            dicts.append({"speed": 100.0 + i, "gear": 4, "gas": 0.5, "distance": i * 2.0,
+                          "tyre_pressure": [26.0, 26.1, 26.2, 26.3],
+                          "track": "Spa", "car": "Test"})
+        lidos = []
+        for nome, amostras in (("obj", objetos), ("dict", dicts)):
+            destino = os.path.join(self.tmp_dir, f"{nome}.ld")
+            self.assertTrue(MotecExporter().export(amostras, destino), nome)
+            lidos.append(read_ld_file(destino))
+        a, b = lidos
+        self.assertEqual(a["metadata"]["venue"], "Spa")
+        self.assertEqual(b["metadata"]["venue"], "Spa")
+        for canal in b["channels"]:
+            if canal in ("Lap_Time", "Time"):
+                continue
+            np.testing.assert_allclose(a["channels"][canal]["data"],
+                                       b["channels"][canal]["data"],
+                                       atol=1e-3, err_msg=canal)
+        self.assertIn("Tyre_Press_FL", b["channels"])
+        # Os dicts não trouxeram temperatura de pneu: o canal não existe
+        self.assertNotIn("Tyre_Temp_FL", b["channels"])
+
+    def test_texto_sempre_termina_em_nulo(self):
+        for texto in ("A" * 80, "A" * 64, "", "Autódromo José Carlos Pace — São Paulo"):
+            campo = _pad_string(texto, 64)
+            self.assertEqual(len(campo), 64)
+            self.assertEqual(campo[-1], 0, texto)
+        self.assertEqual(_pad_string("José — São", 32).rstrip(b"\0"), b"Jose - Sao")
+
+    def _ld_valido(self) -> str:
+        destino = os.path.join(self.tmp_dir, "ok.ld")
+        self.assertTrue(MotecExporter().export(self._volta(), destino))
+        return destino
+
+    def test_ld_truncado_levanta_valueerror(self):
+        destino = self._ld_valido()
+        with open(destino, "rb") as f:
+            conteudo = f.read()
+        for tamanho in (0, 10, HEAD_SIZE - 1):
+            with open(destino, "wb") as f:
+                f.write(conteudo[:tamanho])
+            with self.assertRaises(ValueError):
+                read_ld_file(destino)
+
+    def test_ld_com_canais_em_circulo_termina(self):
+        """O último canal apontando para o primeiro prendia a leitura."""
+        destino = self._ld_valido()
+        with open(destino, "rb") as f:
+            conteudo = bytearray(f.read())
+        primeiro = struct.unpack_from("<I", conteudo, 8)[0]
+        total = struct.unpack(HEAD_FORMAT, bytes(conteudo[:HEAD_SIZE]))[11]
+        ultimo = primeiro + (total - 1) * CHAN_SIZE
+        self.assertEqual(struct.unpack_from("<I", conteudo, ultimo + 4)[0], 0)
+        struct.pack_into("<I", conteudo, ultimo + 4, primeiro)
+        with open(destino, "wb") as f:
+            f.write(conteudo)
+        self.assertEqual(len(read_ld_file(destino)["channels"]), total)
+
+    def _ldx(self, tempo, setores=None):
+        destino = os.path.join(self.tmp_dir, "volta.ldx")
+        MotecLDXWriter.write(destino, tempo, lap_number=3, sector_times_s=setores)
+        return ET.parse(destino).getroot()
+
+    def test_ldx_indice_do_grupo_de_setores(self):
+        raiz = self._ldx(90.0, [30.0, 30.0, 30.0])
+        grupos = {g.get("Name"): g.get("Index") for g in raiz.iter("MarkerGroup")}
+        self.assertEqual(grupos.get("Beacons"), "0")
+        self.assertEqual([i for n, i in grupos.items() if n != "Beacons"], ["1"])
+
+    def test_ldx_nunca_escreve_sessenta_segundos(self):
+        for tempo, esperado in ((119.9996, "02:00.000"), (59.9999, "01:00.000"),
+                                (89.745, "01:29.745"), (60.0, "01:00.000")):
+            texto = ET.tostring(self._ldx(tempo), encoding="unicode")
+            self.assertIn(esperado, texto)
+            self.assertNotIn(":60.", texto)
 
     def test_invalid_data_graceful_handling(self):
         """Garante tratamento gracioso sem exceção ao passar dados inválidos/vazios."""

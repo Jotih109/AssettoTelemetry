@@ -39,10 +39,17 @@ MMAP_PHYSICS  = "acpmf_physics"
 MMAP_GRAPHICS = "acpmf_graphics"
 MMAP_STATIC   = "acpmf_static"
 
-# Segundos sem o packetId mudar até considerar o jogo desconectado/pausado
+# Segundos sem o packetId mudar até considerar o jogo desconectado
 STALE_TIMEOUT = 2.0
 # Segundos desconectado até tentar remapear a memória (AC reiniciado)
 REMAP_TIMEOUT = 5.0
+# Com o jogo PAUSADO os contadores param de propósito, então "parado" não prova
+# que ele fechou. De quanto em quanto tempo confirmar que o processo continua lá.
+PAUSE_PROBE_INTERVAL = 5.0
+# De quanto em quanto tempo tentar abrir o bloco estático que faltou no connect()
+STATIC_RETRY_INTERVAL = 1.0
+# Quantas vezes reler um bloco que o jogo alterou no meio da nossa cópia
+SEQLOCK_RETRIES = 4
 
 # O AC1 publica `steerAngle` normalizado (-1.0 .. 1.0), não em graus.
 # Multiplicamos por metade do steer lock típico para exibir em graus.
@@ -203,23 +210,26 @@ class SPageFileStatic(ctypes.Structure):
         ("aidFuelRate",              ctypes.c_float),
         ("aidTireRate",              ctypes.c_float),
         ("aidMechanicalDamage",      ctypes.c_float),
-        # ATENÇÃO: no SDK do AC estes campos são `bool` (1 byte cada).
-        # Declará-los como int32 desalinharia TODOS os campos seguintes.
-        ("aidAllowTyreBlankets",     ctypes.c_bool),
+        # ATENÇÃO: no SharedFileOut.h do AC1 as flags abaixo ocupam 4 bytes cada
+        # (`int`). Declará-las como c_bool (1 byte) encolhe o struct e desloca
+        # TODOS os campos seguintes: trackSPlineLength e trackConfiguration
+        # saíam 8 bytes antes do lugar, e de carSkin em diante, 14. Os offsets
+        # oficiais são conferidos em tests/test_assettocorsa_provider.py.
+        ("aidAllowTyreBlankets",     ctypes.c_int32),
         ("aidStability",             ctypes.c_float),
         ("aidAutoClutch",            ctypes.c_int32),
         ("aidAutoBlip",              ctypes.c_int32),
-        ("hasDRS",                   ctypes.c_bool),
-        ("hasERS",                   ctypes.c_bool),
-        ("hasKERS",                  ctypes.c_bool),
+        ("hasDRS",                   ctypes.c_int32),
+        ("hasERS",                   ctypes.c_int32),
+        ("hasKERS",                  ctypes.c_int32),
         ("kersMaxJ",                 ctypes.c_float),
         ("engineBrakeSettingsCount", ctypes.c_int32),
         ("ersPowerControllerCount",  ctypes.c_int32),
         ("trackSPlineLength",        ctypes.c_float),   # metros
         ("trackConfiguration",       ctypes.c_wchar * 33),
         ("ersMaxJ",                  ctypes.c_float),
-        ("isTimedRace",              ctypes.c_bool),
-        ("hasExtraLap",              ctypes.c_bool),
+        ("isTimedRace",              ctypes.c_int32),
+        ("hasExtraLap",              ctypes.c_int32),
         ("carSkin",                  ctypes.c_wchar * 33),
         ("reversedGridPositions",    ctypes.c_int32),
         ("PitWindowStart",           ctypes.c_int32),
@@ -306,8 +316,12 @@ class SharedBlock:
 
     A view é mapeada inteira (tamanho 0 = "todo o bloco"), então não é preciso
     adivinhar o tamanho que a versão do jogo publicou. A leitura é feita com
-    memmove para uma cópia local do struct — evita ler campos "rasgados"
-    no meio de uma escrita do jogo.
+    memmove para uma cópia local do struct.
+
+    O memmove sozinho não impede leitura "rasgada": o jogo escreve em outro
+    processo e pode atualizar o bloco no meio da cópia — metade do quadro
+    antigo, metade do novo. `read()` confere o packetId antes e depois da cópia
+    e repete quando ele mudou.
     """
 
     def __init__(self, handle, address):
@@ -328,10 +342,30 @@ class SharedBlock:
             return cls(handle, address)
         return None
 
+    def _packet_id(self) -> int:
+        """packetId publicado agora (é sempre o primeiro int32 do bloco)."""
+        return ctypes.c_int32.from_address(self._address).value
+
+    def _copy(self, dest) -> None:
+        ctypes.memmove(ctypes.byref(dest), self._address, ctypes.sizeof(dest))
+
     def read(self, struct_cls):
-        """Copia o bloco para uma instância nova de struct_cls."""
+        """
+        Copia o bloco para uma instância nova de struct_cls.
+
+        Nos blocos com packetId a cópia só vale se o contador for o mesmo antes
+        e depois. Esgotadas as tentativas, devolve a última cópia: um quadro
+        possivelmente misto a 60 Hz incomoda menos que travar a leitura.
+        """
         dest = struct_cls()
-        ctypes.memmove(ctypes.byref(dest), self._address, ctypes.sizeof(struct_cls))
+        if struct_cls._fields_[0][0] != "packetId":
+            self._copy(dest)
+            return dest
+        for _ in range(SEQLOCK_RETRIES):
+            antes = self._packet_id()
+            self._copy(dest)
+            if antes == dest.packetId == self._packet_id():
+                break
         return dest
 
     def close(self):
@@ -365,14 +399,20 @@ class AssettoCorsaTelemetryProvider(TelemetryProvider):
         self._mm_graphics: Optional[SharedBlock] = None
         self._mm_static: Optional[SharedBlock] = None
 
-        # Detecção de "jogo parado": o packetId para de mudar
+        # Detecção de "jogo parado": os packetId param de mudar
         self._last_packet_id = -1
+        self._last_graphics_id = -1
         self._last_packet_change = 0.0
+        self._last_pause_probe = 0.0
         self._is_connected = False
 
-        # Cache do bloco estático (só muda ao trocar de sessão)
+        # Cache do bloco estático (só muda ao trocar de sessão). A comparação é
+        # byte a byte: decodificar os três nomes a cada quadro só para descobrir
+        # que nada mudou era o trecho mais caro desta leitura.
         self._static: Optional[SPageFileStatic] = None
-        self._static_signature = ""
+        self._static_bytes = b""
+        self._static_names = ("", "", "")       # carro, pista, piloto
+        self._last_static_attempt = 0.0
 
     # -----------------------------------------------------------------------
     # Interface TelemetryProvider
@@ -416,11 +456,27 @@ class AssettoCorsaTelemetryProvider(TelemetryProvider):
 
         # --- Detecção de conexão -------------------------------------------
         now = time.monotonic()
+        paused = graphics.status == AC_PAUSE
         if physics.packetId != self._last_packet_id:
             self._last_packet_id = physics.packetId
             self._last_packet_change = now
+        if graphics.packetId != self._last_graphics_id:
+            self._last_graphics_id = graphics.packetId
+            # Em pausa e em replay a FÍSICA para, mas o jogo continua vivo e o
+            # bloco gráfico segue contando. Andando, quem manda é a física.
+            if paused or graphics.status == AC_REPLAY:
+                self._last_packet_change = now
 
         fresh = (now - self._last_packet_change) < STALE_TIMEOUT
+        if paused and not fresh and physics.packetId > 0:
+            # ESC no meio da volta: tudo congelado é o normal, não desconexão.
+            fresh = self._paused_game_alive(now)
+            if self._mm_physics is None:
+                return state
+            if fresh:
+                # Ao voltar da pausa o primeiro quadro ainda traz o contador
+                # velho; sem esta renovação ele cairia como "jogo fechado".
+                self._last_packet_change = now
         in_session = graphics.status in (AC_LIVE, AC_PAUSE, AC_REPLAY)
         self._is_connected = bool(fresh and in_session and physics.packetId > 0)
 
@@ -453,23 +509,67 @@ class AssettoCorsaTelemetryProvider(TelemetryProvider):
     # Leitura de memória
     # -----------------------------------------------------------------------
 
+    def _paused_game_alive(self, now: float) -> bool:
+        """
+        O jogo pausado ainda existe?
+
+        Um bloco de memória compartilhada vive enquanto ALGUÉM o mantiver
+        aberto — inclusive nós. Se o piloto sair do jogo pelo menu de pausa, o
+        nosso próprio handle segura o bloco com status "pausado" para sempre, e
+        o dashboard ficaria conectado a um jogo que já fechou. A prova é soltar
+        e reabrir: se o jogo morreu, o bloco some junto com o nosso handle.
+        """
+        if (now - self._last_pause_probe) < PAUSE_PROBE_INTERVAL:
+            return True
+        self._last_pause_probe = now
+        self._mm_physics.close()
+        self._mm_physics = SharedBlock.open(MMAP_PHYSICS)
+        if self._mm_physics is None:
+            self._release()
+            return False
+        return True
+
     def _read_static(self) -> Optional[SPageFileStatic]:
         """Lê o bloco estático, reaproveitando o cache enquanto a sessão não troca."""
         if self._mm_static is None:
-            return self._static
+            # O bloco estático pode nascer depois dos outros dois. Sem tentar de
+            # novo, a sessão inteira ficava como "Unknown Track / Unknown Car".
+            now = time.monotonic()
+            if (now - self._last_static_attempt) < STATIC_RETRY_INTERVAL:
+                return self._static
+            self._last_static_attempt = now
+            self._mm_static = SharedBlock.open(MMAP_STATIC)
+            if self._mm_static is None:
+                return self._static
 
         try:
             static = self._mm_static.read(SPageFileStatic)
         except Exception:
             return self._static
 
-        signature = f"{static.carModel}|{static.track}|{static.trackConfiguration}"
-        if signature != self._static_signature:
-            self._static_signature = signature
+        raw = bytes(static)
+        if raw != self._static_bytes:
+            anterior = self._static
+            self._static_bytes = raw
             self._static = static
-            print(f"[AC] Sessão: {static.track} / {static.carModel} "
-                  f"(SM v{static.smVersion}, AC v{static.acVersion})")
+            self._static_names = self._display_names(static)
+            if (anterior is None or anterior.carModel != static.carModel
+                    or anterior.track != static.track
+                    or anterior.trackConfiguration != static.trackConfiguration):
+                print(f"[AC] Sessão: {static.track} / {static.carModel} "
+                      f"(SM v{static.smVersion}, AC v{static.acVersion})")
         return self._static
+
+    @staticmethod
+    def _display_names(static: SPageFileStatic) -> tuple:
+        """`(carro, pista, piloto)` já prontos para exibição."""
+        car = _clean_ac_name(static.carModel) or "Unknown Car"
+        track = _clean_ac_name(static.track)
+        layout = _clean_ac_name(static.trackConfiguration)
+        if track and layout and layout.lower() != track.lower():
+            track = f"{track} — {layout}"
+        player = f"{static.playerName} {static.playerSurname}".strip()
+        return car, track or "Unknown Track", player
 
     def _release(self):
         """Fecha os mapeamentos e zera o estado de conexão."""
@@ -484,7 +584,10 @@ class AssettoCorsaTelemetryProvider(TelemetryProvider):
 
         self._is_connected = False
         self._last_packet_id = -1
+        self._last_graphics_id = -1
         self._last_packet_change = 0.0
+        self._last_pause_probe = 0.0
+        self._last_static_attempt = 0.0
 
     # -----------------------------------------------------------------------
     # Conversão para TelemetryState
@@ -495,15 +598,7 @@ class AssettoCorsaTelemetryProvider(TelemetryProvider):
         if static is None:
             return
 
-        car = _clean_ac_name(static.carModel)
-        state.car_name = car or "Unknown Car"
-
-        track = _clean_ac_name(static.track)
-        layout = _clean_ac_name(static.trackConfiguration)
-        if track and layout and layout.lower() != track.lower():
-            state.track_name = f"{track} — {layout}"
-        else:
-            state.track_name = track or "Unknown Track"
+        state.car_name, state.track_name, state.player_name = self._static_names
 
         if static.maxRpm > 0:
             state.max_rpm = float(static.maxRpm)
@@ -514,7 +609,6 @@ class AssettoCorsaTelemetryProvider(TelemetryProvider):
         if static.sectorCount > 0:
             state.sector_count = int(static.sectorCount)
 
-        state.player_name = f"{static.playerName} {static.playerSurname}".strip()
         state.has_drs  = bool(static.hasDRS)
         state.has_ers  = bool(static.hasERS)
         state.has_kers = bool(static.hasKERS)

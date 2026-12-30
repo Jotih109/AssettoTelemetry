@@ -263,11 +263,84 @@ try:
         win.tree.clearSelection()
         item.setSelected(True)
         app.processEvents()
-        win.on_delete_clicked()
+        # Apagar pergunta antes, com o Não de padrão
+        perguntas, resposta = [], [mapa.QMessageBox.No]
+        original = mapa.QMessageBox.question
+        mapa.QMessageBox.question = staticmethod(
+            lambda *a: perguntas.append(a) or resposta[0])
+        try:
+            win.on_delete_clicked()
+            assert lib.find(TRACK, CAR, suja.lap_id) is not None, \
+                "apagou com a resposta Não"
+            _pai, _titulo, texto, _botoes, padrao = perguntas[0]
+            assert padrao == mapa.QMessageBox.No
+            assert suja.lap_time_str in texto and "(fixada)" in texto, texto
+            resposta[0] = mapa.QMessageBox.Yes
+            win.on_delete_clicked()
+            # Sem nada marcado não há o que perguntar
+            win.tree.clearSelection()
+            win.on_delete_clicked()
+            assert len(perguntas) == 2, len(perguntas)
+        finally:
+            mapa.QMessageBox.question = original
         assert lib.find(TRACK, CAR, suja.lap_id) is None, "a volta não foi apagada"
         assert win.tree.topLevelItem(0).childCount() >= 1
 
     check("fixar com alfinete e apagar a volta", pin_and_delete)
+
+    def pistas_diferentes():
+        """
+        Metro 800 de uma pista não é o metro 800 da outra: sem delta, e avisado.
+        """
+        def curvas_do_delta():
+            return len(win.plots["__delta__"].listDataItems())
+
+        com_outro_carro = lib.save_lap(
+            TRACK, "outro carro", telemetry=telemetry(), lap_time_str="1:33.000",
+            sector_times_ms=[31000, 31000, 31000], lap_number=1, full_lap=True)
+        de_fora = lib.save_lap(
+            "Monza", CAR, telemetry=telemetry(speed=190.0), lap_time_str="1:50.000",
+            sector_times_ms=[36000, 37000, 37000], lap_number=1, full_lap=True)
+        base = saved[0]
+        try:
+            win.selected = [(TRACK, CAR, base), (TRACK, CAR, saved[1])]
+            win.redraw()
+            assert curvas_do_delta() == 1 and "⚠" not in win.lbl_laps.text()
+
+            win.selected = [(TRACK, CAR, base), (TRACK, "outro carro", com_outro_carro)]
+            win.redraw()
+            assert curvas_do_delta() == 1, "carros diferentes se comparam"
+            assert "carros diferentes" in win.lbl_laps.text()
+
+            win.selected = [(TRACK, CAR, base), ("Monza", CAR, de_fora)]
+            win.redraw()
+            assert curvas_do_delta() == 0, "delta entre pistas diferentes"
+            assert "PISTAS diferentes" in win.lbl_laps.text()
+            # A legenda comprida quebra a linha em vez de alargar a janela
+            assert win.lbl_laps.minimumSizeHint().width() < 400, \
+                win.lbl_laps.minimumSizeHint().width()
+
+            # E a de fora não vira referência do relatório
+            pedidos = []
+            dialogo = mapa.LapReportDialog
+            mapa.LapReportDialog = lambda *a, **kw: (
+                pedidos.append(kw["ref_rec"]) or type("D", (), {"exec_": lambda s: 0})())
+            win._selected_records = lambda: win.selected
+            try:
+                win.on_generate_report()
+                win.selected = [(TRACK, CAR, base), (TRACK, CAR, saved[1])]
+                win.on_generate_report()
+            finally:
+                mapa.LapReportDialog = dialogo
+                del win._selected_records
+            assert pedidos == [None, saved[1]], pedidos
+        finally:
+            lib.delete(TRACK, "outro carro", com_outro_carro.lap_id)
+            lib.delete("Monza", CAR, de_fora.lap_id)
+            win.selected = []
+            win.redraw()
+
+    check("avisar voltas de pistas diferentes", pistas_diferentes)
 
     def volta_apagada_por_fora():
         """Arquivo removido à mão não pode derrubar a tela."""

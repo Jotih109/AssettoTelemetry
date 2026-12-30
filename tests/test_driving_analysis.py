@@ -652,7 +652,140 @@ def test_punta_taco_oscilacao_freio():
     return f"detectou oscilação de freio ({rep.worst_brake_drop * 100:.0f}%) no punta-taco"
 
 
+def test_giro_caindo_nao_e_punta_taco():
+    """
+    Pé preso no gás durante a freada, com o giro só CAINDO, não é punta-taco.
+
+    Numa freada o giro cai sempre: medir maior menos menor dava 300 rpm de
+    "salto" para qualquer encostada no acelerador, e o vício saía elogiado.
+    """
+    n = 200
+    freio, gas, rpm = [0.0] * n, [0.0] * n, [7000.0] * n
+    for i in range(40, 120):
+        freio[i] = 0.8
+        rpm[i] = 7000.0 - (i - 40) * 40.0        # -40 rpm por amostra
+    for i in range(60, 70):
+        gas[i] = 0.4                             # 0,5 s com o pé no gás
+    comum = dict(brake=freio, gas=gas, gear=[4] * n,
+                 speed=[200.0 - i * 0.5 for i in range(n)])
+    ch = canais(n, rpm=rpm, **comum)
+    assert da.detect_punta_tacos(ch) == [], "giro caindo virou punta-taco"
+    assert da.unwanted_brake_throttle_overlap(ch) == 10 / 80
+    # O mesmo pulso com o giro subindo 400 rpm é
+    for k, i in enumerate(range(60, 70)):
+        rpm[i] = 6200.0 + k * 45.0
+    blips = da.detect_punta_tacos(canais(n, rpm=rpm, **comum))
+    assert len(blips) == 1 and abs(blips[0].rpm_spike - 405.0) < 1e-6, blips
+    return "giro caindo: pé preso; giro subindo: golpe"
+
+
+def _freada(perfil, repete=5):
+    """Volta com a mesma freada `repete` vezes, uma pressão por amostra."""
+    freio = []
+    for _ in range(repete):
+        freio += [0.0] * 20 + list(perfil)
+    freio += [0.0] * 20
+    return canais(len(freio), brake=freio, gas=[0.0] * len(freio))
+
+
+def test_respiro_no_comeco_da_freada_nao_e_repisada():
+    """Pressão que ainda está SUBINDO pode oscilar à vontade."""
+    subindo = [0.20, 0.16, 0.30, 0.28, 0.50, 0.70, 0.90, 0.90,
+               0.80, 0.65, 0.50, 0.35, 0.20]
+    rep = da.brake_release_report(_freada(subindo))
+    assert rep.jitter_zones == 0, f"{rep.jitter_zones} repisadas inventadas"
+    # E a repisada de verdade é vista mesmo com o começo suave
+    repisa = [0.20, 0.50, 0.90, 0.90, 0.60, 0.40, 0.75, 0.50, 0.20]
+    ch = _freada(repisa)
+    rep = da.brake_release_report(ch)
+    assert rep.jitter_zones == 5, rep.jitter_zones
+    assert abs(da.brake_zones(ch)[0].jitter_depth - 0.35) < 1e-9
+    return "0 de 5 na subida, 5 de 5 na soltura"
+
+
+def test_medidas_aceitam_o_que_ja_foi_calculado():
+    """Passar `blips` e `zonas` prontos dá o mesmo número, sem revarrer."""
+    ch = _freada([0.5, 0.9, 0.9, 0.5, 0.3, 0.7, 0.3])
+    blips = da.detect_punta_tacos(ch)
+    zonas = da.brake_zones(ch, blips)
+    original = da.detect_punta_tacos
+    da.detect_punta_tacos = lambda _ch: (_ for _ in ()).throw(
+        AssertionError("varreu a volta de novo"))
+    try:
+        rep = da.brake_release_report(ch, zonas)
+        da.punta_taco_analysis(ch, blips)
+        da.unwanted_brake_throttle_overlap(ch, blips)
+    finally:
+        da.detect_punta_tacos = original
+    assert rep.jitter_zones == da.brake_release_report(ch).jitter_zones
+    return f"{len(zonas)} freadas de uma varredura só"
+
+
+def test_subesterco_nao_se_mede_por_uma_batida():
+    """Um pico solto de volante e de G (zebra, toque) não manda na régua."""
+    n = 400
+    steer = [100.0 if i % 2 else 80.0 for i in range(n)]
+    g_lat = [1.5] * n
+    limpo = da.understeer_fraction(canais(n, steer=steer, g_lat=g_lat))
+    g_lat[200], steer[200] = 6.0, 700.0
+    batido = da.understeer_fraction(canais(n, steer=steer, g_lat=g_lat))
+    assert limpo == 0.0 and batido == 0.0, (limpo, batido)
+    return "0% com e sem a batida"
+
+
+def test_grampo_de_carro_com_asa_nao_e_subesterco():
+    """
+    A 70 km/h ninguém faz os 4 g da curva de alta: o carro está virando tudo o
+    que pode. Já metade do G que ele costuma fazer ALI é subesterço.
+    """
+    n = 400
+    speed = [250.0] * 200 + [70.0] * 200
+    steer = [40.0] * 200 + [100.0] * 200
+    g_lat = [4.0] * 200 + [1.8] * 200
+    fr = da.understeer_fraction(canais(n, speed=speed, steer=steer, g_lat=g_lat))
+    assert fr == 0.0, f"grampo acusado de subesterço ({fr:.0%})"
+    g_lat[300:] = [0.8] * 100
+    fr = da.understeer_fraction(canais(n, speed=speed, steer=steer, g_lat=g_lat))
+    assert abs(fr - 0.5) < 1e-9, fr
+    return "0% no limite do grampo, 50% com a frente escorregando"
+
+
+def _troca(antes, depois, gas=1.0, rpm=4000.0):
+    n = 200
+    return da.shift_report(
+        canais(n, gear=[antes] * 100 + [depois] * 100, gas=[gas] * n,
+               rpm=[rpm] * n), max_rpm=8000.0)
+
+
+def test_engatar_a_primeira_nao_e_troca():
+    assert _troca(1, 2) is None, "neutro -> 1ª contou como troca"
+    assert _troca(0, 1) is None, "ré -> neutro contou como troca"
+    assert _troca(2, 3).early == 1, "1ª -> 2ª é troca"
+    return "neutro -> 1ª não conta; 1ª -> 2ª conta"
+
+
+def test_subir_marcha_a_meio_gas_nao_e_troca_cedo():
+    assert _troca(4, 5, gas=0.5) is None, "short-shift em curva virou erro"
+    assert _troca(4, 5, gas=0.9).early == 1
+    # Volta sem o canal do acelerador continua sendo medida
+    assert da.shift_report(canais(200, gear=[4] * 100 + [5] * 100, gas=[],
+                                  rpm=[4000.0] * 200), max_rpm=8000.0).early == 1
+    return "50% de gás: escolha; 90%: troca cedo"
+
+
 for nome, fn in [
+    ("pedais: giro caindo não é punta-taco", test_giro_caindo_nao_e_punta_taco),
+    ("pedais: respiro na subida não é repisada",
+     test_respiro_no_comeco_da_freada_nao_e_repisada),
+    ("pedais: medidas aproveitam o que já foi calculado",
+     test_medidas_aceitam_o_que_ja_foi_calculado),
+    ("volante: uma batida não manda na régua",
+     test_subesterco_nao_se_mede_por_uma_batida),
+    ("volante: grampo de carro com asa não é subesterço",
+     test_grampo_de_carro_com_asa_nao_e_subesterco),
+    ("motor: engatar a primeira não é troca", test_engatar_a_primeira_nao_e_troca),
+    ("motor: subir marcha a meio gás não é troca cedo",
+     test_subir_marcha_a_meio_gas_nao_e_troca_cedo),
     ("janela por metragem", test_janela_por_metragem),
     ("janela de uma curva", test_janela_de_curva),
     ("índice da amostra mais próxima", test_indice_mais_proximo),

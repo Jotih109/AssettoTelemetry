@@ -229,6 +229,7 @@ class RaceEngineer:
 
     def __init__(self):
         self._last_said = {}       # key -> now
+        self._last_severity = {}   # key -> severidade da última vez
         self._last_speak_at = -999.0
         self._lap_times_ms = []
         self._last_damage = 0.0
@@ -243,6 +244,7 @@ class RaceEngineer:
 
     def reset(self):
         self._last_said.clear()
+        self._last_severity.clear()
         self._last_speak_at = -999.0
         self._lap_times_ms.clear()
         self._last_damage = 0.0
@@ -257,14 +259,24 @@ class RaceEngineer:
 
     # -- controle de repetição -------------------------------------------
 
-    def _ready(self, key: str, now: float) -> bool:
-        """Já passou o tempo de espera desta regra?"""
+    def _ready(self, key: str, now: float, severity: str = INFO) -> bool:
+        """
+        Já passou o tempo de espera desta regra?
+
+        Agravou para crítico: não há espera. O "pneu esquentando" de cinco
+        segundos atrás não pode engolir o "pneu superaquecido" de agora. O
+        caminho de volta espera normalmente, senão uma temperatura oscilando
+        em cima do limiar viraria uma ladainha.
+        """
+        if severity == CRITICAL and self._last_severity.get(key) != CRITICAL:
+            return True
         cooldown = COOLDOWNS_S.get(key.split(":")[0], DEFAULT_COOLDOWN_S)
         last = self._last_said.get(key)
         return last is None or (now - last) >= cooldown
 
-    def _mark(self, key: str, now: float):
+    def _mark(self, key: str, now: float, severity: str = INFO):
         self._last_said[key] = now
+        self._last_severity[key] = severity
 
     def should_speak(self, now: float) -> bool:
         """
@@ -357,6 +369,21 @@ class RaceEngineer:
         return "race" in (getattr(state, "session_type", "") or "").lower()
 
     @staticmethod
+    def _laps_to_go(state) -> Optional[float]:
+        """
+        Quanto de corrida ainda falta, em voltas (com fração).
+
+        None fora de corrida por número de voltas: corrida por tempo e treino
+        não têm um fim que se possa contar em voltas.
+        """
+        total = getattr(state, "total_laps", 0) or 0
+        if total <= 0:
+            return None
+        feitas = getattr(state, "completed_laps", 0) or 0
+        pos = min(1.0, max(0.0, getattr(state, "track_position", 0.0) or 0.0))
+        return max(0.0, total - feitas - pos)
+
+    @staticmethod
     def is_on_track(state) -> bool:
         """
         O carro está em pista, sob comando do piloto?
@@ -382,11 +409,13 @@ class RaceEngineer:
         out = []
 
         def add(key, severity, text, detail=""):
-            if not self._ready(key, now):
-                return
-            self._mark(key, now)
+            """Emite o recado, se já for hora. Devolve se emitiu."""
+            if not self._ready(key, now, severity):
+                return False
+            self._mark(key, now, severity)
             out.append(Advice(key=key, severity=severity, text=text,
                               detail=detail, kind="live"))
+            return True
 
         na_pista = self.is_on_track(state)
 
@@ -473,18 +502,24 @@ class RaceEngineer:
                 continue
             if self._sector_said[i - 1] == d:
                 continue
-            self._sector_said[i - 1] = d
+            tratado = True                  # empate: não há o que dizer
             if d <= -SECTOR_TIE_S:
-                add(f"sector:{i}", INFO,
-                    f"Bateu a referência no {_ordinal_setor(i)}, "
-                    f"ganhou {abs(d):.2f}", f"S{i} {_fmt_s(d)}")
+                tratado = add(f"sector:{i}", INFO,
+                              f"Bateu a referência no {_ordinal_setor(i)}, "
+                              f"ganhou {abs(d):.2f}", f"S{i} {_fmt_s(d)}")
             elif d >= SECTOR_LOSS_S:
-                add(f"sector:{i}", ATTENTION,
-                    f"Perdeu {d:.2f} no {_ordinal_setor(i)}",
-                    f"S{i} {_fmt_s(d)}")
+                tratado = add(f"sector:{i}", ATTENTION,
+                              f"Perdeu {d:.2f} no {_ordinal_setor(i)}",
+                              f"S{i} {_fmt_s(d)}")
+            # Só conta como dito o que FOI dito: engolido pelo tempo de
+            # espera, o setor ainda está para ser comentado.
+            if tratado:
+                self._sector_said[i - 1] = d
 
         # --- Melhor volta em jogo na reta final ---
-        if pos >= BEST_LAP_ZONE:
+        # Volta com corte de pista não vai valer: anunciar "melhor volta na mão"
+        # faria o piloto se arriscar por um tempo que o jogo já anulou.
+        if pos >= BEST_LAP_ZONE and getattr(state, "is_valid_lap", True):
             length = getattr(state, "track_length", 0.0) or 0.0
             faltam = int(max(0.0, (1.0 - pos) * length))
             resto = f", faltam {faltam} metros" if faltam > 0 else ""
@@ -507,18 +542,31 @@ class RaceEngineer:
             # Consertou no box: a marca d'água tem que descer junto, senão um
             # amassado novo depois do reparo fica mudo até superar o antigo.
             self._last_damage = dano
-        if (dano >= DAMAGE_WARNING and dano >= self._last_damage + DAMAGE_STEP
-                and self._ready("damage", now)):
+        piorou = (dano >= self._last_damage + DAMAGE_STEP
+                  or self._last_damage < DAMAGE_CRITICAL <= dano)
+        if dano >= DAMAGE_WARNING and piorou:
             severidade = CRITICAL if dano >= DAMAGE_CRITICAL else ATTENTION
-            add("damage", severidade,
-                "Dano sério no carro, avalia se dá para seguir"
-                if severidade == CRITICAL
-                else "Carro danificado, sente como ele está respondendo",
-                f"{dano:.0f}% de dano")
-            self._last_damage = dano
+            if add("damage", severidade,
+                   "Dano sério no carro, avalia se dá para seguir"
+                   if severidade == CRITICAL
+                   else "Carro danificado, sente como ele está respondendo",
+                   f"{dano:.0f}% de dano"):
+                self._last_damage = dano
 
-        # Combustível
+        # Combustível. O que importa numa corrida não é quantas voltas o
+        # tanque dá, e sim se ele chega ao fim: uma volta e meia de gasolina é
+        # aperto na volta 3 e é sobra na última.
         laps_left = getattr(state, "fuel_laps_remaining", 0.0)
+        faltam = self._laps_to_go(state)
+        if faltam is not None and laps_left > 0.0:
+            if laps_left >= faltam:
+                add("fuel_ok", INFO,
+                    "Combustível tranquilo, chega até o fim da corrida",
+                    f"{laps_left:.1f} voltas de autonomia para "
+                    f"{faltam:.1f} restantes")
+                laps_left = 0.0             # sem alarme: o assunto acabou aqui
+            elif laps_left > FUEL_LAPS_WARNING:
+                laps_left = 0.0             # não fecha: quem diz é o fim da volta
         if 0.0 < laps_left <= FUEL_LAPS_CRITICAL:
             add("fuel", CRITICAL, "Combustível crítico, menos de uma volta",
                 f"{laps_left:.1f} volta restante")
@@ -654,11 +702,15 @@ class RaceEngineer:
         # de pilotagem saem sem lugar, que é exatamente o que os tornava
         # inúteis numa volta de dois minutos.
         corners = [c.corner for c in (comparisons or [])]
-        out.extend(self._pedal_advice(lap, corners, track_length))
+        # Uma varredura só: pedais, eletrônica e soltura de freio olham todos
+        # para os mesmos golpes de acelerador e as mesmas freadas.
+        blips = da.detect_punta_tacos(lap)
+        zonas = da.brake_zones(lap, blips)
+        out.extend(self._pedal_advice(lap, corners, track_length, blips, zonas))
         out.extend(self._steering_advice(lap, ref, corners, track_length))
         out.extend(self._engine_advice(lap, state))
         out.extend(self._electronics_advice(lap_telemetry or {}, corners,
-                                            track_length, lap))
+                                            track_length, lap, zonas))
         if state is not None:
             out.extend(self._race_advice(state))
 
@@ -950,8 +1002,9 @@ class RaceEngineer:
 
     # -- pedais -----------------------------------------------------------
 
-    def _pedal_advice(self, lap: "da.LapChannels", corners: list = None,
-                      track_length: float = 0.0) -> List[Advice]:
+    def _pedal_advice(self, lap: "da.LapChannels", corners: list,
+                      track_length: float, blips: list,
+                      zonas: list) -> List[Advice]:
         """
         Como o freio e o acelerador foram usados — e em QUAL freada.
 
@@ -961,14 +1014,12 @@ class RaceEngineer:
         parte com que o piloto consegue fazer algo na volta seguinte.
         """
         out = []
-        corners = corners or []
-        zonas = da.brake_zones(lap)
 
         # --- Pé preso x Punta-taco ---
-        pt_report = da.punta_taco_analysis(lap)
+        pt_report = da.punta_taco_analysis(lap, blips)
         if pt_report.heel_and_toe_detected:
             # O piloto está reduzindo com punta-taco: não acusa erro de overlap nas reduções!
-            unwanted = da.unwanted_brake_throttle_overlap(lap)
+            unwanted = da.unwanted_brake_throttle_overlap(lap, blips)
             if unwanted is not None and unwanted >= OVERLAP_FRACTION:
                 pior = self._zona_para_falar(zonas, "unwanted_overlap_fraction", corners, track_length)
                 onde = self._onde(corners, track_length,
@@ -1017,7 +1068,7 @@ class RaceEngineer:
                                               pior.corner_anchor_m if pior else None),
                     kind="lap", time_at_stake=0.25))
 
-        freio = da.brake_release_report(lap)
+        freio = da.brake_release_report(lap, zonas)
         if freio is None:
             return out
 
@@ -1179,9 +1230,9 @@ class RaceEngineer:
 
     # -- eletrônica -------------------------------------------------------
 
-    def _electronics_advice(self, lap_telemetry: dict, corners: list = None,
-                            track_length: float = 0.0,
-                            lap: "da.LapChannels" = None) -> List[Advice]:
+    def _electronics_advice(self, lap_telemetry: dict, corners: list,
+                            track_length: float, lap: "da.LapChannels",
+                            zonas: list) -> List[Advice]:
         """
         ABS e TC ao longo da volta: vício de pilotagem, não evento isolado.
 
@@ -1194,7 +1245,6 @@ class RaceEngineer:
         curva (freada, entrada, ápice, saída).
         """
         out = []
-        corners = corners or []
         abs_arr = lap_telemetry.get("abs_intervention") or []
         tc_arr = lap_telemetry.get("tc_intervention") or []
         distances = lap_telemetry.get("distance") or []
@@ -1215,7 +1265,6 @@ class RaceEngineer:
             if forte / len(abs_arr) >= ABS_LAP_FRACTION:
                 # A freada em que o ABS mais trabalhou é o lugar do recado —
                 # mais preciso que o pico do canal, porque é medida por freada.
-                zonas = da.brake_zones(lap) if lap is not None else []
                 pior = self._zona_para_falar(zonas, "abs_peak", corners, track_length)
                 metros = pior.corner_anchor_m if pior else pico_em(abs_arr)
                 onde = self._onde(corners, track_length, metros,
@@ -1235,13 +1284,26 @@ class RaceEngineer:
         if tc_arr:
             forte = sum(1 for v in tc_arr if v >= TC_LIVE_THRESHOLD)
             if forte / len(tc_arr) >= TC_LAP_FRACTION:
-                metros = pico_em(tc_arr)
-                onde = self._onde(corners, track_length, metros)
+                # A curva em que o TC cortou por MAIS TEMPO, e não a do maior
+                # pico: um pico de uma amostra numa zebra apontava para a curva
+                # errada enquanto a tração sumia inteira em outra.
+                curva, cortes = da.worst_tc_corner(lap, corners, track_length,
+                                                   TC_LIVE_THRESHOLD)
+                if curva is not None:
+                    onde = f" {ca.where_phrase(curva, ca.PHASE_EXIT)}"
+                    indice = curva.index
+                else:
+                    metros = pico_em(tc_arr)
+                    onde = self._onde(corners, track_length, metros)
+                    indice = self._corner_index(corners, track_length, metros)
                 out.append(Advice(
                     key="lap:tc", severity=ATTENTION,
                     text=f"Tração cortando{onde}. Abre o gás mais devagar",
-                    detail=f"TC forte em {forte / len(tc_arr) * 100:.0f}% da volta",
-                    corner=self._corner_index(corners, track_length, metros),
+                    detail=(f"TC forte em {forte / len(tc_arr) * 100:.0f}% da volta"
+                            + (f"; {cortes / forte * 100:.0f}% disso "
+                               f"{ca.corner_article(ca.corner_label(curva))} "
+                               f"{ca.corner_label(curva)}" if curva else "")),
+                    corner=indice,
                     kind="lap", time_at_stake=0.2))
         return out
 
@@ -1301,17 +1363,23 @@ class RaceEngineer:
             detail=f"variação de {spread:.3f}s", kind="lap",
             time_at_stake=spread)
 
-    def register_fuel(self, fuel_left: float) -> Optional[Advice]:
+    def register_fuel(self, fuel_left: float,
+                      pit_lap: bool = False) -> Optional[Advice]:
         """
         Consumo da volta que fechou, contra a média das anteriores.
 
         Consumo é resultado de pilotagem: quem estica marcha e abre o gás de
         supetão gasta mais. Vira conselho quando a volta destoa da média.
+
+        Volta de box não é medida — ela anda devagar e pode reabastecer —, mas
+        o nível em que ela termina é de onde a próxima parte. Sem anotá-lo, a
+        primeira volta depois da parada era comparada com o tanque de ANTES
+        dela, e saía como consumo de três voltas numa só.
         """
         if fuel_left is None or fuel_left <= 0:
             return None
         anterior, self._last_fuel = self._last_fuel, fuel_left
-        if anterior is None or fuel_left > anterior:
+        if pit_lap or anterior is None or fuel_left > anterior:
             return None                         # reabasteceu ou primeira volta
         gasto = anterior - fuel_left
         if gasto <= 0:

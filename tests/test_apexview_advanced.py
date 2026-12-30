@@ -1,5 +1,7 @@
 import os
+import shutil
 import sys
+import tempfile
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
@@ -16,8 +18,18 @@ from core.lap_library import LapLibrary, RetentionPolicy
 from ui.telemetry_studio import TelemetryStudioWindow
 
 def test_all():
+    # Catálogo vazio num temporário: lendo o telemetry_data/ de verdade, o
+    # resultado dependia das voltas de quem rodasse o teste.
+    data_dir = tempfile.mkdtemp(prefix="ac_advanced_test_")
+    try:
+        _run(data_dir)
+    finally:
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+
+def _run(data_dir):
     app = QApplication.instance() or QApplication([])
-    library = LapLibrary(retention=RetentionPolicy(enabled=False))
+    library = LapLibrary(data_dir=data_dir, retention=RetentionPolicy(enabled=False))
     win = TelemetryStudioWindow(library)
 
     print("=== TESTE 1: CARREGAMENTO DUAL E SELECAO DE VOLTA ===")

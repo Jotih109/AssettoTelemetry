@@ -12,6 +12,11 @@ Este módulo agrupa os recados em CANAIS e guarda o volume de cada um. É o
 mesmo princípio de uma mesa de som: cada fonte tem o seu fader, e quem mistura
 é você.
 
+De fábrica, só fala o que tem LUGAR e CONSEQUÊNCIA: as curvas, o carro e as
+bandeiras. Vício de pedal, ABS, setor e clima nascem mudos: são verdade sobre a
+volta inteira, e no ouvido viram conversa de fundo que não diz onde mexer.
+Estão todos no painel, e o fader deles está ali para quem quiser ouvir.
+
 O que o mixer NÃO faz
 ---------------------
 Ele mexe só na VOZ. O painel de texto continua mostrando tudo, sempre — um
@@ -43,6 +48,8 @@ class Channel:
     prefixes: tuple
     #: Frase de exemplo, para o botão "ouvir" da mesa.
     sample: str
+    #: Volume de fábrica. Zero = só no painel, até o piloto subir o fader.
+    default: int = VOLUME_MAX
 
 
 #: Os canais, na ordem em que aparecem na mesa — do que fala DURANTE a curva
@@ -63,22 +70,24 @@ CHANNELS: List[Channel] = [
         label="Veredito na saída",
         hint="Logo depois da curva: quanto você perdeu ou ganhou nela",
         prefixes=("coach_exit:", "coach_ok:"),
-        sample="Perdeu 2 décimos na Curva 5, freou cedo",
+        sample="Perdeu 2 décimos na Curva 5, freou 12 metros antes",
     ),
     Channel(
         id="corner",
-        label="Curvas no fim da volta",
-        hint="O balanço curva a curva quando a volta fecha",
-        prefixes=("corner:", "corner_ok:", "coach_summary"),
-        sample="Curva 5: perdeu 0,30 segundos, freou 20 metros antes",
+        label="Resumo da volta",
+        hint="Quando a volta fecha: o tempo dela e as curvas que mais custaram",
+        prefixes=("lap:debrief", "corner:", "corner_ok:", "coach_summary"),
+        sample=("1 32 e 4, 3 décimos atrás. Perdeu 2 décimos na Curva 5, "
+                "freou 12 metros antes"),
     ),
     Channel(
         id="driving",
         label="Pedal, volante e marcha",
         hint="Vícios da volta: repisada, freio largado, subesterço, troca cedo, punta-taco",
         prefixes=("lap:overlap", "lap:brake_", "lap:understeer", "lap:steer_",
-                  "lap:shift_", "lap:limiter", "limiter", "lap:punta_taco"),
+                  "lap:shift_", "lap:limiter", "lap:punta_taco"),
         sample="Tá largando o freio de uma vez na freada da Curva 4",
+        default=0,
     ),
     Channel(
         id="electronics",
@@ -86,14 +95,16 @@ CHANNELS: List[Channel] = [
         hint="Roda travando na freada, tração cortando na saída",
         prefixes=("lap:abs", "lap:tc", "abs", "tc"),
         sample="Tá travando a roda na freada da Curva 9. Chega mais suave",
+        default=0,
     ),
     Channel(
         id="pace",
         label="Tempo, setor e delta",
-        hint="Delta contra a referência, setor que fechou, melhor volta e teto teórico",
-        prefixes=("lap:melhor", "lap:pior", "lap:sector", "lap:consistencia",
-                  "delta", "sector:", "best_lap", "last_lap:", "theoretical_ceiling"),
-        sample="Perdemos 0,35 segundos pra referência nessa volta",
+        hint="Delta no meio da volta, setor que fechou, ritmo e teto teórico",
+        prefixes=("lap:sector", "lap:consistencia",
+                  "delta", "sector:", "best_lap", "theoretical_ceiling"),
+        sample="Perdeu 0,35 no setor 2",
+        default=0,
     ),
     Channel(
         id="car",
@@ -108,12 +119,14 @@ CHANNELS: List[Channel] = [
         hint="Asfalto esquentando, pista verde, vento",
         prefixes=("track_temp", "grip", "wind"),
         sample="O asfalto esfriou 4 graus, o grip mudou",
+        default=0,
     ),
     Channel(
         id="flags",
         label="Bandeira e penalidade",
-        hint="Bandeira, penalidade, corte de pista. Baixe por sua conta.",
-        prefixes=("flag", "penalty", "cut"),
+        hint=("Bandeira, penalidade, corte de pista, limitador ligado e última "
+              "volta. Baixe por sua conta."),
+        prefixes=("flag", "penalty", "cut", "limiter", "last_lap:"),
         sample="Bandeira amarela, reduza o ritmo",
     ),
 ]
@@ -121,8 +134,8 @@ CHANNELS: List[Channel] = [
 #: Canal usado quando a chave não casa com nenhum prefixo. Existe para um
 #: recado novo NUNCA nascer mudo: quem adiciona uma regra no engenheiro e
 #: esquece de classificá-la vai ouvi-la, e não passar semanas sem entender por
-#: que ela nunca falou.
-DEFAULT_CHANNEL_ID = "pace"
+#: que ela nunca falou. Por isso precisa ser um canal que nasce audível.
+DEFAULT_CHANNEL_ID = "corner"
 
 _BY_ID: Dict[str, Channel] = {c.id: c for c in CHANNELS}
 
@@ -150,8 +163,8 @@ class VoiceMix:
     """
     O volume de cada canal, de 0 a 100.
 
-    Canal ausente vale 100: uma mesa gravada por uma versão anterior do app,
-    sem o canal novo, não pode silenciá-lo por omissão.
+    Canal ausente vale o de fábrica (`Channel.default`): a mesa guarda só o que
+    o piloto mexeu.
     """
 
     levels: Dict[str, int] = dataclasses.field(default_factory=dict)
@@ -159,11 +172,12 @@ class VoiceMix:
     # -- consulta ----------------------------------------------------------
 
     def level(self, channel_id: str) -> int:
-        bruto = self.levels.get(channel_id, VOLUME_MAX)
+        fabrica = _BY_ID[channel_id].default if channel_id in _BY_ID else VOLUME_MAX
         try:
-            return max(VOLUME_MIN, min(VOLUME_MAX, int(bruto)))
+            return max(VOLUME_MIN, min(VOLUME_MAX,
+                                       int(self.levels.get(channel_id, fabrica))))
         except (TypeError, ValueError):
-            return VOLUME_MAX
+            return fabrica
 
     def set_level(self, channel_id: str, value: int) -> None:
         self.levels[channel_id] = max(VOLUME_MIN, min(VOLUME_MAX, int(value)))
@@ -192,9 +206,9 @@ class VoiceMix:
     # -- disco -------------------------------------------------------------
 
     def to_dict(self) -> dict:
-        """Só o que difere do cheio — mesa no padrão não polui o config."""
+        """Só o que difere da fábrica — mesa no padrão não polui o config."""
         return {cid: v for cid, v in sorted(self.levels.items())
-                if cid in _BY_ID and v != VOLUME_MAX}
+                if cid in _BY_ID and v != _BY_ID[cid].default}
 
     @classmethod
     def from_dict(cls, data) -> "VoiceMix":
@@ -207,7 +221,7 @@ class VoiceMix:
             try:
                 mix.set_level(cid, valor)
             except (TypeError, ValueError, OverflowError):
-                # Um canal ilegível fica no volume cheio; os outros não podem
-                # se perder por causa dele.
+                # Um canal ilegível fica no de fábrica; os outros não podem se
+                # perder por causa dele.
                 continue
         return mix

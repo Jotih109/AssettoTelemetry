@@ -328,7 +328,8 @@ class AjusteVoz(QMainWindow):
 
         explicacao = QLabel(
             "Volume de cada assunto. Zero cala a VOZ daquele assunto — "
-            "o painel de texto do dashboard continua mostrando tudo.")
+            "o painel de texto do dashboard continua mostrando tudo. De "
+            "fábrica falam as curvas, o carro e as bandeiras.")
         explicacao.setWordWrap(True)
         explicacao.setFont(T.f_label(8))
         explicacao.setStyleSheet(f"color: {T.TXT_DIM};")
@@ -350,6 +351,11 @@ class AjusteVoz(QMainWindow):
         raiz.addWidget(area, 1)
 
         linha = QHBoxLayout()
+        b_fabrica = _botao("De fábrica")
+        b_fabrica.setToolTip("Curvas, carro e bandeiras; o resto só no painel.")
+        b_fabrica.clicked.connect(lambda: self._aplicar_preset(
+            {c.id: c.default for c in CHANNELS}, "de fábrica"))
+        linha.addWidget(b_fabrica)
         b_tudo = _botao("Tudo no máximo")
         b_tudo.clicked.connect(lambda: self._mesa_toda(VOLUME_MAX))
         linha.addWidget(b_tudo)
@@ -457,8 +463,8 @@ class AjusteVoz(QMainWindow):
     def _preset_coach(self):
         self._aplicar_preset({
             "coach_cue": 100, "coach_exit": 100, "corner": 100,
-            "driving": 70, "electronics": 70,
-            "pace": 40, "car": 0, "track": 0, "flags": 100,
+            "driving": 0, "electronics": 0,
+            "pace": 0, "car": 0, "track": 0, "flags": 100,
         }, "só o coach de curva")
 
     def _preset_corrida(self):

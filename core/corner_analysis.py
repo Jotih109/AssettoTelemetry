@@ -107,9 +107,9 @@ BRAKE_LOOKBACK_M = 300.0
 #: Se o carro ganhou mais que isto entre uma freada e o ápice, ele voltou a
 #: acelerar no meio do caminho: aquela freada era de outra curva (km/h).
 REACCELERATION_KMH = 10.0
-#: Até onde as duas pontas da gravação podem ficar da linha de chegada para
-#: que o fim de uma volta emende no começo da outra (m)...
-LAP_SEAM_M = 30.0
+#: Buraco máximo entre o fim de uma volta e o começo da outra para que uma
+#: emende na outra (m)...
+LAP_SEAM_M = 60.0
 #: ...e quanto a velocidade pode diferir entre elas (km/h). Uma volta que
 #: começou parada no box não continua a que terminou a 250 na reta.
 LAP_SEAM_KMH = 40.0
@@ -118,6 +118,16 @@ LAP_SEAM_KMH = 40.0
 EDGE_TOLERANCE_M = 5.0
 #: Quantos metros DEPOIS do fim da curva procurar a retomada plena.
 THROTTLE_LOOKAHEAD_M = 250.0
+#: Quantos metros antes da curva o TEMPO dela começa a contar. É na freada que
+#: se perde a maior parte: contando só a partir de onde o carro vira, frear
+#: 20 m cedo demais não custava nada.
+SECTION_APPROACH_M = 150.0
+
+#: Pedal que conta como solto / como pressionado de propósito.
+PEDAL_OFF = 0.05
+PEDAL_PRESSED = 0.20
+#: Quanto o gás precisa recuar, depois de aberto, para ser uma tirada de pé.
+THROTTLE_LIFT = 0.25
 
 #: Quantas voltas LIMPAS confirmam o mapa de uma pista.
 #:
@@ -243,10 +253,21 @@ class CornerMetrics:
     throttle_pct: Optional[float] = None
     entry_time: Optional[float] = None
     exit_time: Optional[float] = None
+    #: Como a freada foi feita: maior pressão (0..1) e quantos segundos o pedal
+    #: levou para ir dela até solto
+    brake_peak: Optional[float] = None
+    brake_release_s: Optional[float] = None
+    #: Segundos sem pisar em nada entre soltar o freio e abrir o gás
+    coast_s: Optional[float] = None
+    #: Abriu o gás na saída e teve que tirar o pé: quanto (0..1)
+    throttle_lift: Optional[float] = None
+    exit_speed: Optional[float] = None
+    #: Marcha no ápice, como o piloto a chama (1, 2, 3...)
+    apex_gear: Optional[int] = None
 
     @property
     def section_time(self) -> Optional[float]:
-        """Tempo gasto entre o início e o fim da curva, em segundos."""
+        """Tempo gasto na curva, da freada ao fim dela, em segundos."""
         if self.entry_time is None or self.exit_time is None:
             return None
         dt = self.exit_time - self.entry_time
@@ -1251,14 +1272,17 @@ def _braking_window(telemetry: dict, previous: Optional[dict], from_m: float,
         fonte = previous if (previous or {}).get("distance") else telemetry
         d_f, v_f = fonte["distance"], fonte.get("speed") or []
         v_t = telemetry.get("speed") or []
-        emenda = (length - d_f[-1] <= LAP_SEAM_M and distances[0] <= LAP_SEAM_M
+        # As voltas não começam no metro zero (a linha de chegada não fica
+        # exatamente nele), mas uma começa onde a outra terminou.
+        emenda = (distances[0] + length - d_f[-1] <= LAP_SEAM_M
                   and (not v_f or not v_t
                        or abs(v_f[-1] - v_t[0]) <= LAP_SEAM_KMH))
         if emenda:
-            cauda = _index_range(d_f, length + from_m, d_f[-1])
+            cauda = _index_range(d_f, length + from_m,
+                                 min(d_f[-1], distances[0] + length))
             junta(fonte, cauda)
             anterior = antes_de(fonte, cauda.start)
-        from_m = 0.0
+        from_m = max(from_m, distances[0])
 
     trecho = _index_range(distances, from_m, to_m)
     if not dist:
@@ -1303,11 +1327,90 @@ def _braking_onset(freio: List[float], vel: List[float],
     return comeco
 
 
+def section_start_m(corners: List[Corner], i: int, track_length: float) -> float:
+    """
+    Onde começa a contar o tempo da curva `i`: na reta, antes da freada.
+
+    São SECTION_APPROACH_M, ou metade da reta quando ela é curta — a outra
+    metade é a saída da curva anterior. Na primeira curva pode sair negativo
+    (antes da linha de chegada).
+    """
+    start = corners[i].start_m(track_length)
+    prev_end = (corners[i - 1].end_m(track_length) if i > 0
+                else corners[-1].end_m(track_length) - track_length)
+    return start - min(SECTION_APPROACH_M, max(0.0, start - prev_end) / 2.0)
+
+
+def _section_entry_time(distances: List[float], times: List[float],
+                        from_m: float) -> Optional[float]:
+    """
+    Instante em que o trecho da curva começou.
+
+    Se ele começa antes da linha de chegada, o começo é a própria linha: o
+    cronômetro zera ali, e em toda volta no mesmo lugar.
+    """
+    if from_m < distances[0] and times and times[0] < 1.0:
+        return 0.0
+    return _interp_at(distances, times, from_m)
+
+
+def _pedal_work(telemetry: dict, brake_from: int, apex: int, end: int,
+                metrics: CornerMetrics) -> None:
+    """
+    Mede COMO os pedais foram usados na curva, da freada até a saída.
+
+    É o que separa "perdeu tempo" de "por quê": soltar o freio de uma vez,
+    passear sem pedal nenhum e abrir o gás antes da hora deixam rastros
+    diferentes, e cada um se corrige de um jeito.
+    """
+    times = telemetry.get("times") or []
+    brake = telemetry.get("brake") or []
+    gas = telemetry.get("gas") or []
+    n = min(len(times), len(brake), len(gas), end)
+    if n - brake_from < 3:
+        return
+
+    peak_i = max(range(brake_from, max(brake_from + 1, min(apex + 1, n))),
+                 key=lambda i: brake[i])
+    released = brake_from
+    if brake[peak_i] >= PEDAL_PRESSED:
+        metrics.brake_peak = float(brake[peak_i])
+        # Do último instante perto do máximo até o pé sair do pedal
+        strong = peak_i
+        for i in range(peak_i, n):
+            if brake[i] >= 0.8 * brake[peak_i]:
+                strong = i
+            elif brake[i] < PEDAL_OFF:
+                metrics.brake_release_s = float(times[i] - times[strong])
+                released = i
+                break
+        else:
+            released = n
+
+    # Sem pedal nenhum, entre soltar o freio e abrir o gás
+    i = released
+    while i < n and gas[i] < PEDAL_PRESSED:
+        i += 1
+    if metrics.brake_peak is not None and released < n:
+        metrics.coast_s = float(times[min(i, n - 1)] - times[released])
+
+    # Gás aberto e devolvido. Só vale depois do ápice: antes, é punta-taco
+    top, lift = 0.0, 0.0
+    for i in range(max(i, apex), n):
+        if gas[i] > top:
+            if lift < THROTTLE_LIFT:
+                top = float(gas[i])
+        else:
+            lift = max(lift, top - float(gas[i]))
+    metrics.throttle_lift = lift if lift >= THROTTLE_LIFT else 0.0
+
+
 def analyze_corner(telemetry: dict, corner: Corner, track_length: float = 0.0,
                    search_from_m: float = None,
                    search_to_m: float = None,
                    throttle_full: float = None,
-                   previous: dict = None) -> CornerMetrics:
+                   previous: dict = None,
+                   section_from_m: float = None) -> CornerMetrics:
     """
     Calcula as métricas da curva sobre os arrays de uma volta:
       * Ponto de início de frenagem (m) e velocidade na frenagem (km/h)
@@ -1318,7 +1421,8 @@ def analyze_corner(telemetry: dict, corner: Corner, track_length: float = 0.0,
     `search_from_m` negativo significa "antes da linha de chegada" (ver
     `search_bounds`). `previous` é a volta anterior, quando quem chama a tem:
     é nela que está uma freada feita antes da linha. `throttle_full` evita
-    refazer `throttle_full_level` a cada curva.
+    refazer `throttle_full_level` a cada curva. `section_from_m` é onde o tempo
+    da curva começa a contar (ver `section_start_m`); sem ele, no início dela.
     """
     distances = telemetry.get("distance") or []
     times = telemetry.get("times") or []
@@ -1336,8 +1440,10 @@ def analyze_corner(telemetry: dict, corner: Corner, track_length: float = 0.0,
     start_m = corner.start_m(length)
     end_m = corner.end_m(length)
 
-    metrics.entry_time = _interp_at(distances, times, start_m)
+    metrics.entry_time = _section_entry_time(
+        distances, times, start_m if section_from_m is None else section_from_m)
     metrics.exit_time = _interp_at(distances, times, end_m)
+    metrics.exit_speed = _interp_at(distances, speeds, end_m)
 
     # --- Velocidade mínima (ápice) ---
     apex_idx = None
@@ -1389,6 +1495,21 @@ def analyze_corner(telemetry: dict, corner: Corner, track_length: float = 0.0,
     if metrics.throttle_point_m is None and max_gas_seen > 0.0:
         metrics.throttle_pct = float(max_gas_seen * 100.0)
 
+    if apex_idx is not None:
+        gears = telemetry.get("gear") or []
+        if apex_idx < len(gears) and gears[apex_idx] >= 2:
+            metrics.apex_gear = int(gears[apex_idx]) - 1    # 2 = primeira
+        # A freada pode ter começado antes da linha de chegada: aí ela é
+        # medida a partir do que esta volta tem.
+        inicio = metrics.braking_point_m
+        if inicio is None:
+            inicio = start_m
+        elif inicio > metrics.v_min_m:
+            inicio = distances[0]
+        fim = _index_range(distances, end_m, end_m + EDGE_TOLERANCE_M).start
+        _pedal_work(telemetry, _index_range(distances, inicio, end_m).start,
+                    apex_idx, fim, metrics)
+
     return metrics
 
 
@@ -1429,7 +1550,8 @@ def analyze_lap(telemetry: dict, corners: List[Corner],
     for i, corner in enumerate(corners):
         from_m, to_m = search_bounds(corners, i, length)
         out.append(analyze_corner(telemetry, corner, length, from_m, to_m,
-                                  throttle_full=fundo))
+                                  throttle_full=fundo,
+                                  section_from_m=section_start_m(corners, i, length)))
     return out
 
 

@@ -58,7 +58,8 @@ def corner(index=1, name="C1", start=0.1, end=0.2):
 
 
 def comparison(index=1, name="C1", delta_t=None, d_vmin=None, d_brake=None,
-               d_throttle=None, v_min=95.0, start=0.1, end=0.2, v_min_m=100.0):
+               d_throttle=None, v_min=95.0, start=0.1, end=0.2, v_min_m=100.0,
+               gears=(None, None), exits=(None, None)):
     """
     Monta um CornerComparison com os deltas que o teste quer.
 
@@ -68,7 +69,7 @@ def comparison(index=1, name="C1", delta_t=None, d_vmin=None, d_brake=None,
     c = corner(index, name, start, end)
     lap = ca.CornerMetrics(corner=c, v_min=v_min, v_min_m=v_min_m,
                            braking_point_m=500.0, throttle_point_m=700.0,
-                           entry_time=10.0,
+                           entry_time=10.0, apex_gear=gears[0], exit_speed=exits[0],
                            exit_time=10.0 + (delta_t if delta_t else 0.0) + 3.0)
     ref = ca.CornerMetrics(
         corner=c,
@@ -76,6 +77,7 @@ def comparison(index=1, name="C1", delta_t=None, d_vmin=None, d_brake=None,
         v_min_m=v_min_m,
         braking_point_m=(500.0 - d_brake) if d_brake is not None else None,
         throttle_point_m=(700.0 - d_throttle) if d_throttle is not None else None,
+        apex_gear=gears[1], exit_speed=exits[1],
         entry_time=10.0, exit_time=13.0)
     return ca.CornerComparison(corner=c, lap=lap, ref=ref)
 
@@ -207,12 +209,36 @@ def test_prioridade_por_tempo_perdido():
     return f"ordem das curvas: {curvas}"
 
 
-def test_limita_quantidade_de_curvas():
+def test_painel_lista_toda_curva_que_custou_tempo():
+    """"Quero saber por curva": o painel não escolhe três e esconde o resto."""
     eng = RaceEngineer()
     muitas = [comparison(i, f"C{i}", delta_t=0.10 + i * 0.01) for i in range(1, 9)]
-    adv = eng.analyze_lap(muitas)
-    assert len(por_chave(adv, "corner:")) <= 3, textos(adv)
-    return f"{len(por_chave(adv, 'corner:'))} curvas comentadas de 8"
+    adv = por_chave(eng.analyze_lap(muitas), "corner:")
+    assert [a.corner for a in adv] == [8, 7, 6, 5, 4, 3, 2, 1], textos(adv)
+    return "8 curvas de 8, da pior para a menor"
+
+
+def test_painel_poe_as_curvas_antes_dos_vicios():
+    """Largar o freio em todas as freadas é verdade, mas não vem antes do ONDE."""
+    n = 200
+    freio = [0.0] * n
+    for k in range(4):
+        for i in range(20 + k * 45, 32 + k * 45):
+            freio[i] = 0.9
+    adv = RaceEngineer().analyze_lap(
+        [comparison(1, "C1", delta_t=0.08)],
+        lap_telemetry=lap_channels(n, brake=freio, gas=[0.0] * n))
+    assert por_chave(adv, "lap:brake_abrupt"), textos(adv)
+    assert adv[0].key == "corner:1", textos(adv)
+    return textos(adv)[:80]
+
+
+def test_curva_perdida_por_erro_nao_vira_aula():
+    adv = RaceEngineer().analyze_lap([comparison(1, "C1", delta_t=1.8, d_brake=-30.0)])
+    t = por_chave(adv, "corner:")[0]
+    assert t.text == "Curva 1: perdeu 1.80 segundos", t.text
+    assert "erro ou tráfego" in t.detail, t.detail
+    return t.display
 
 
 def test_reforco_positivo():
@@ -235,31 +261,24 @@ def test_reforco_positivo_diz_o_porque():
     Elogio sem motivo o piloto não consegue repetir de propósito.
     """
     eng = RaceEngineer()
-    n = 200
-    rapida = eng.analyze_lap(
-        [comparison(2, "Mergulho", delta_t=-0.22)],
-        lap_telemetry=lap_channels(n, speed=[160.0] * n),
-        ref_telemetry=lap_channels(n, speed=[150.0] * n), state=state())
-    bom = por_chave(rapida, "corner_ok:")[0].text
-    assert "mais rápido" in bom, bom
-
-    colada = eng.analyze_lap(
-        [comparison(2, "Mergulho", delta_t=-0.22)],
-        lap_telemetry=lap_channels(n), ref_telemetry=lap_channels(n),
-        state=state())
-    linha = por_chave(colada, "corner_ok:")[0].text
-    assert "ápice" in linha, linha
-    return f"{bom} || {linha}"
+    esperado = {
+        "saiu 10 por hora mais rápido": dict(exits=(160.0, 150.0), d_vmin=5.0),
+        "passou 5 por hora mais rápido no ápice": dict(d_vmin=5.0, d_brake=12.0),
+        "freou 12 metros mais dentro": dict(d_brake=12.0),
+    }
+    for motivo, kw in esperado.items():
+        adv = eng.analyze_lap([comparison(2, "Mergulho", delta_t=-0.22, **kw)])
+        t = por_chave(adv, "corner_ok:")[0].text
+        assert t == f"Curva 2: ganhou 0.22 segundos, {motivo}", t
+    return " || ".join(esperado)
 
 
 def test_volta_boa_nao_gera_critica():
     """Volta melhor que a referência em tudo: nada de conselho de curva."""
     eng = RaceEngineer()
     adv = eng.analyze_lap(
-        [comparison(1, "C1", delta_t=-0.10), comparison(2, "C2", delta_t=-0.05)],
-        lap_time_str="1:29.100", lap_delta_s=-0.15)
+        [comparison(1, "C1", delta_t=-0.10), comparison(2, "C2", delta_t=-0.05)])
     assert not por_chave(adv, "corner:"), textos(adv)
-    assert any("Boa volta" in a.text for a in adv), textos(adv)
     return textos(adv)[:70]
 
 
@@ -290,12 +309,7 @@ def test_sem_referencia_nao_fala_de_curva():
 
 def test_curva_marcha_errada_no_apice():
     eng = RaceEngineer()
-    n = 200
-    lap = lap_channels(n, gear=[3] * n)          # 3 no jogo = 2ª marcha
-    ref = lap_channels(n, gear=[4] * n)          # 4 no jogo = 3ª marcha
-    adv = eng.analyze_lap(
-        [comparison(1, "Ferradura", delta_t=0.30, v_min_m=750.0)],
-        lap_telemetry=lap, ref_telemetry=ref, state=state())
+    adv = eng.analyze_lap([comparison(1, "Ferradura", delta_t=0.30, gears=(2, 3))])
     t = [a for a in adv if a.corner == 1][0].text
     assert "2ª" in t and "3ª" in t, t
     return t
@@ -303,11 +317,8 @@ def test_curva_marcha_errada_no_apice():
 
 def test_curva_velocidade_de_saida():
     eng = RaceEngineer()
-    n = 200
-    lap = lap_channels(n, speed=[120.0] * n)
-    ref = lap_channels(n, speed=[130.0] * n)
-    adv = eng.analyze_lap([comparison(1, "Junção", delta_t=0.25)],
-                          lap_telemetry=lap, ref_telemetry=ref, state=state())
+    adv = eng.analyze_lap([comparison(1, "Junção", delta_t=0.25,
+                                      exits=(120.0, 130.0))])
     t = [a for a in adv if a.corner == 1][0].text
     assert "10 por hora mais devagar" in t, t
     assert "reta" in t.lower(), t
@@ -493,10 +504,9 @@ def test_punta_taco_nao_vira_erro_de_overlap():
                       brake=brake, gas=gas, gear=gear, rpm=rpm)
     adv = eng.analyze_lap([], lap_telemetry=ch)
     assert not por_chave(adv, "lap:overlap"), f"acusou overlap indevidamente: {textos(adv)}"
-    pt = por_chave(adv, "lap:punta_taco")
-    assert pt, f"não reconheceu punta-taco: {textos(adv)}"
-    assert "Punta-taco" in pt[0].text, pt[0].text
-    return pt[0].text
+    # ...e o punta-taco bem feito não é assunto: elogio não diz onde mexer
+    assert not por_chave(adv, "lap:punta_taco"), textos(adv)
+    return "punta-taco limpo: silêncio"
 
 
 def test_punta_taco_com_oscilacao_no_freio():
@@ -625,7 +635,7 @@ def test_volante_brusco_contra_a_referencia():
     return rough[0].detail
 
 
-def test_volante_suave_ganha_elogio():
+def test_volante_suave_nao_e_assunto():
     eng = RaceEngineer()
     n = 200
     suave = [30.0 + 0.05 * i for i in range(n)]
@@ -633,8 +643,8 @@ def test_volante_suave_ganha_elogio():
     adv = eng.analyze_lap([], lap_telemetry=lap_channels(n, steer=suave,
                                                          g_lat=[1.0] * n),
                           ref_telemetry=lap_channels(n, steer=bruto))
-    assert por_chave(adv, "lap:steer_smooth"), textos(adv)
-    return "elogio quando o volante está mais suave que a referência"
+    assert not por_chave(adv, "lap:steer"), textos(adv)
+    return "volante mais suave que a referência: silêncio"
 
 
 # ---------------------------------------------------------------------------
@@ -1101,21 +1111,95 @@ def test_escolha_do_que_falar():
     de rotina, porque é ela que muda a próxima volta.
     """
     eng = RaceEngineer()
+    curvas = [comparison(1, "C1", delta_t=0.12),
+              comparison(2, "Ferradura", delta_t=0.42, d_brake=-20.0)]
     adv = eng.analyze_lap(
-        [comparison(1, "C1", delta_t=0.08),
-         comparison(2, "Ferradura", delta_t=0.42, d_brake=-20.0)],
-        state=state(total_laps=20, completed_laps=5, fuel_laps_remaining=6.0),
-        lap_time_str="1:30.100", lap_delta_s=0.6)
+        curvas, state=state(total_laps=20, completed_laps=5, fuel_laps_remaining=6.0))
 
     falados = eng.pick_for_voice(adv, limit=2)
     assert len(falados) == 2, len(falados)
     assert any("Curva 2" in a.text for a in falados), textos(falados)
+
+    # Com o resumo da volta, ele é o que se ouve: as curvas soltas repetiriam
+    # o que ele já disse, e sobra lugar para o combustível.
+    resumo = eng.lap_debrief(curvas, "1:30.100", 0.6)[0]
+    falados = eng.pick_for_voice([resumo] + adv, limit=2)
+    assert falados[0] is resumo, textos(falados)
+    assert not [a for a in falados[1:] if a.corner], textos(falados)
 
     adv_crit = eng.analyze_live(state(fuel_laps_remaining=0.5), now=1.0) + adv
     falados = eng.pick_for_voice(adv_crit, limit=2)
     assert falados[0].severity == CRITICAL, falados[0].severity
     assert any("Curva 2" in a.text for a in falados), textos(falados)
     return textos(falados)[:90]
+
+
+def debrief(*args, **kw):
+    return [a.text for a in RaceEngineer().lap_debrief(*args, **kw)]
+
+
+def test_resumo_diz_tempo_curva_e_causa():
+    """Tempo, quanto custou, ONDE e POR QUÊ — a versão curta perde a 2ª curva."""
+    curvas = [comparison(7, delta_t=0.12, d_throttle=25.0),
+              comparison(4, delta_t=0.21, d_brake=-12.0),
+              comparison(9, delta_t=0.10)]
+    longa, curta = debrief(curvas, "1:32.456", 0.31)
+    assert curta == ("1:32.4, 3 décimos atrás. Perdeu 2 décimos na Curva 4, "
+                     "freou 12 metros antes"), curta
+    assert longa == curta + (". E 1 décimo na Curva 7, pé no fundo só "
+                             "25 metros depois"), longa
+    return longa
+
+
+def test_resumo_da_melhor_volta_ainda_aponta_curva():
+    """Melhorar não é o fim da conversa: é quando mais se quer saber o resto."""
+    t, = debrief([comparison(4, delta_t=0.21, d_vmin=-6.0, v_min=88.0)],
+                 "1:31.900", -0.4)
+    assert t == ("1:31.9, melhorou 4 décimos. Ainda tem 2 décimos na Curva 4, "
+                 "passou 6 por hora mais devagar no ápice"), t
+    # Quando o que aconteceu não diz o que fazer, a ordem vai junto
+    lift = comparison(4, delta_t=0.21)
+    lift.lap.throttle_lift, lift.ref.throttle_lift = 0.5, 0.0
+    com_ordem, = debrief([lift], "1:31.900", 0.2)
+    assert com_ordem.endswith("abriu o gás cedo e teve que tirar o pé: "
+                              "espera o carro apontar pra abrir o gás"), com_ordem
+    return t
+
+
+def test_resumo_da_primeira_volta():
+    """Sem nada para comparar, ele diz isso — em vez de ficar mudo ou inventar."""
+    t, = debrief([], "1:32.456")
+    assert "Primeira volta na conta" in t and "curva por curva" in t, t
+    return t
+
+
+def test_resumo_de_volta_com_corte_diz_onde():
+    curva = corner(5, "C5", 0.40, 0.50)
+    kw = dict(valid=False, corners=[curva], track_length=5000.0)
+    t, = debrief([], "1:32.456", 0.3, cuts=[2250.0], **kw)
+    assert t == "1:32.4, não vale: saiu da pista na Curva 5", t
+    suja, = debrief([], "1:32.456", 0.3, **kw)
+    assert "não vale" in suja and "pista" not in suja, suja
+    return t
+
+
+def test_resumo_sem_curva_perdida_ou_sem_tempo():
+    limpo, = debrief([comparison(1, delta_t=0.02)], "1:32.456", 0.01)
+    assert limpo == ("1:32.4, igual à referência. "
+                     "Nenhuma curva passou de 1 décimo"), limpo
+    for sem_tempo in ("", "--:--.---", None):
+        assert debrief([], sem_tempo) == []
+    erro, = debrief([comparison(6, delta_t=1.8, d_brake=-30.0)], "1:34.200", 1.7)
+    assert erro.endswith("Perdeu 1,8 segundos na Curva 6"), erro
+    return limpo
+
+
+def test_tempo_de_volta_falado():
+    falado = RaceEngineer().lap_debrief([], "1:05.432", 0.0)[0].spoken
+    assert falado == "1 zero 5 e 4, igual à referência", falado
+    falado = RaceEngineer().lap_debrief([], "2:32.456", 0.0)[0].spoken
+    assert falado == "2 32 e 4, igual à referência", falado
+    return falado
 
 
 def test_texto_falado_usa_virgula():
@@ -1567,7 +1651,9 @@ for nome, fn in [
     ("curva: ponto de freio quase certo", test_ponto_de_freio_quase_certo),
     ("curva: perda sem causa não inventa motivo", test_perda_sem_causa_identificada),
     ("curva: prioridade pelo tempo perdido", test_prioridade_por_tempo_perdido),
-    ("curva: limita a quantidade de conselhos", test_limita_quantidade_de_curvas),
+    ("curva: o painel lista todas as que custaram", test_painel_lista_toda_curva_que_custou_tempo),
+    ("curva: vem antes dos vícios da volta", test_painel_poe_as_curvas_antes_dos_vicios),
+    ("curva: erro grande não vira aula", test_curva_perdida_por_erro_nao_vira_aula),
     ("curva: reforço positivo onde ganhou", test_reforco_positivo),
     ("curva: reforço positivo diz o porquê", test_reforco_positivo_diz_o_porque),
     ("curva: marcha errada no ápice", test_curva_marcha_errada_no_apice),
@@ -1592,7 +1678,7 @@ for nome, fn in [
     ("pedais: soltura progressiva fica calada", test_freio_solto_progressivo_fica_calado),
     ("volante: subesterço", test_subesterco),
     ("volante: brusco contra a referência", test_volante_brusco_contra_a_referencia),
-    ("volante: suave ganha elogio", test_volante_suave_ganha_elogio),
+    ("volante: suave não é assunto", test_volante_suave_nao_e_assunto),
     ("motor: troca cedo demais", test_troca_cedo_demais),
     ("motor: troca na faixa fica calado", test_troca_na_faixa_fica_calado),
     ("motor: batendo no corte", test_batendo_no_corte),
@@ -1638,6 +1724,12 @@ for nome, fn in [
     ("ao vivo: dano volta a avisar depois do reparo", test_live_dano_volta_a_avisar_depois_do_reparo),
     ("ao vivo: última volta", test_live_ultima_volta),
     ("escolha do que vai para a voz", test_escolha_do_que_falar),
+    ("resumo: tempo, curva e causa", test_resumo_diz_tempo_curva_e_causa),
+    ("resumo: a melhor volta ainda aponta curva", test_resumo_da_melhor_volta_ainda_aponta_curva),
+    ("resumo: primeira volta", test_resumo_da_primeira_volta),
+    ("resumo: volta com corte diz onde", test_resumo_de_volta_com_corte_diz_onde),
+    ("resumo: sem curva perdida, sem tempo", test_resumo_sem_curva_perdida_ou_sem_tempo),
+    ("resumo: tempo de volta falado", test_tempo_de_volta_falado),
     ("texto falado usa vírgula decimal", test_texto_falado_usa_virgula),
     ("intervalo mínimo entre falas", test_intervalo_minimo_entre_falas),
     ("consistência ruim", test_consistencia_ruim),

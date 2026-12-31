@@ -95,6 +95,9 @@ def telemetry(*, corner_times, n=1200):
             "brake": brake, "gas": gas}
 
 
+#: O tempo da curva começa a contar na reta, antes da freada (~250 km/h)
+APPROACH_S = ca.SECTION_APPROACH_M / 70.0
+
 work = tempfile.mkdtemp(prefix="ac_corner_bests_")
 try:
     lib = LapLibrary(data_dir=os.path.join(work, "dados"),
@@ -108,8 +111,8 @@ try:
     check("uma volta produz a melhor passagem de cada curva",
           set(bests) == {1, 2}, str(sorted(bests)))
     check("a duração medida bate com a volta gerada",
-          abs(bests[2].section_s - 8.0) < 0.15,
-          f"{bests[2].section_s:.3f}s (esperado ~8.0)")
+          abs(bests[2].section_s - (8.0 + APPROACH_S)) < 0.15,
+          f"{bests[2].section_s:.3f}s (esperado ~{8.0 + APPROACH_S:.1f})")
     check("o ponto de frenagem é guardado junto",
           bests[2].braking_point_m is not None,
           str(bests[2].braking_point_m))
@@ -136,7 +139,7 @@ try:
           f"{antes[2].section_s:.3f}s")
     n = CornerBestStore.absorb_lap(
         antes, telemetry(corner_times={1: 5.0, 2: 7.2}), CORNERS, LENGTH)
-    check("uma passagem MELHOR substitui", antes[2].section_s < 7.5 and n >= 1,
+    check("uma passagem MELHOR substitui", antes[2].section_s < 7.5 + APPROACH_S and n >= 1,
           f"{antes[2].section_s:.3f}s, {n} curva(s) melhoraram")
     check("...e só a curva que melhorou conta",
           abs(antes[1].section_s - relido[1].section_s) < 1e-6)
@@ -183,7 +186,8 @@ try:
     boot, vistas, lidas = bstore.bootstrap(TRACK, CAR, CORNERS, LENGTH)
     check("o bootstrap leu as voltas do catálogo", lidas == 3, f"{lidas} voltas")
     check("a melhor passagem vem da volta que foi melhor NAQUELA curva",
-          abs(boot[1].section_s - 5.0) < 0.15 and abs(boot[2].section_s - 7.9) < 0.15,
+          abs(boot[1].section_s - (5.0 + APPROACH_S)) < 0.15
+          and abs(boot[2].section_s - (7.9 + APPROACH_S)) < 0.15,
           f"C1 {boot[1].section_s:.2f}s  C2 {boot[2].section_s:.2f}s")
     check("o bootstrap registra de que volta veio cada passagem",
           boot[1].lap_id and boot[2].lap_id and boot[1].lap_id != boot[2].lap_id,
@@ -204,7 +208,7 @@ try:
     check("uma volta nova é absorvida sem reler as antigas", lidas2 == 1,
           f"{lidas2} voltas")
     check("e a melhor passagem melhora com ela",
-          abs(boot2[1].section_s - 4.6) < 0.15, f"{boot2[1].section_s:.2f}s")
+          abs(boot2[1].section_s - (4.6 + APPROACH_S)) < 0.15, f"{boot2[1].section_s:.2f}s")
 
     check("o bootstrap ignora volta de box e volta suja",
           all(r.is_reference_material

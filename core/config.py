@@ -39,7 +39,9 @@ DEFAULTS: Dict[str, Any] = {
 
     # --- Engenheiro de pista ---
     "voice_enabled": True,
-    "engineer_mode": "lap",          # "lap" | "live" | "manual"
+    # "live" = curva a curva, mais o resumo quando a volta fecha;
+    # "lap" = só o resumo; "manual" = só no botão ANALISAR.
+    "engineer_mode": "live",
 
     # --- Voz ---
     # `voice_name` é um pedaço do nome da voz do Windows ("Daniel", "Maria").
@@ -286,7 +288,7 @@ class AppConfig:
 
     def engineer_mode(self) -> str:
         mode = self.get("engineer_mode")
-        return mode if mode in ENGINEER_MODES else "lap"
+        return mode if mode in ENGINEER_MODES else "live"
 
     def voice_mix(self):
         """A mesa de som montada a partir das preferências."""

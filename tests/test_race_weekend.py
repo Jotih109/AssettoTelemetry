@@ -119,6 +119,7 @@ class Cockpit:
             self.seed_coach()
 
         ref = self._reference()
+        self._lap_ref = ref
         self.sm.process_state(state, reference_ghost=ref)
         self.coach.set_reference(ref.get("telemetry", {}))
 
@@ -192,17 +193,17 @@ class Cockpit:
     def _on_lap_completed(self, state):
         entry = self.sm.completed_laps[-1]
         telemetry = self.sm.telemetry_for(entry)
-        ref = self._reference()
+        # A referência de DURANTE a volta: agora ela pode ser esta mesma volta
+        ref = self._lap_ref
         comparisons = ca.compare_laps(telemetry, ref.get("telemetry", {}),
                                       CORNERS, TRACK_LENGTH)
-        # É o MESMO dado que alimenta a tabela curva a curva da interface
+        alvos = self.coach.against_targets(comparisons)
         self.coach.on_lap_completed(comparisons,
                                     pit_lap=bool(entry.get("pit_lap")),
                                     valid=bool(entry.get("valid", True)))
         self.persist_bests()
         advices = self.engineer.analyze_lap(
-            comparisons, lap_telemetry=telemetry, state=state,
-            lap_time_str=entry.get("lap_time_str", ""),
+            alvos, lap_telemetry=telemetry, state=state,
             ref_telemetry=ref.get("telemetry", {}),
             sector_times_ms=entry.get("metadata", {}).get("sector_times_ms"),
             ref_sector_times_ms=ref.get("metadata", {}).get("sector_times_ms"))

@@ -751,7 +751,7 @@ try:
             win._engineer_clock = 3000.0
             antes = painel.list_messages.count()
             win._engineer_live_tick(st)
-            win._engineer_lap_report(st)
+            win._engineer_on_lap_completed(st)
             app.processEvents()
             assert painel.list_messages.count() == antes, "falou sem ser chamado"
 

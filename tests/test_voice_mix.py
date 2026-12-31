@@ -46,9 +46,9 @@ CHAVES_REAIS = [
     "corner:3", "corner_ok:2",
     "lap:abs", "lap:tc", "abs", "tc",
     "lap:overlap", "lap:punta_taco", "lap:brake_jitter", "lap:brake_abrupt", "lap:understeer",
-    "lap:steer_rough", "lap:steer_smooth", "lap:shift_early", "lap:limiter",
+    "lap:steer_rough", "lap:shift_early", "lap:limiter",
     "limiter",
-    "lap:melhor", "lap:pior", "lap:sector:1", "lap:sector_forte:2",
+    "lap:debrief", "lap:sector:1", "lap:sector_forte:2",
     "lap:sector_ok", "lap:consistencia", "lap:consistencia_ok",
     "delta", "sector:1", "best_lap", "last_lap:20",
     "lap:fuel_high", "lap:fuel_race", "fuel", "fuel_ok",
@@ -89,7 +89,10 @@ def test_desempate_pelo_prefixo_mais_longo():
     """
     assert channel_for("lap:fuel_high").id == "car", channel_for("lap:fuel_high").id
     assert channel_for("lap:fuel_race").id == "car"
-    assert channel_for("lap:melhor").id == "pace"
+    assert channel_for("lap:sector:1").id == "pace"
+    # O limitador esquecido ligado na pista é urgente; bater no corte é vício
+    assert channel_for("limiter").id == "flags"
+    assert channel_for("lap:limiter").id == "driving"
     assert channel_for("lap:abs").id == "electronics"
     assert channel_for("lap:brake_jitter").id == "driving"
     # "brake_hot" (freio quente) é carro; "lap:brake_*" (pedal) é pilotagem
@@ -180,11 +183,32 @@ def test_niveis_fora_da_faixa_sao_contidos():
 
 
 def test_nivel_corrompido_cai_no_maximo():
-    """Config editado à mão com texto no lugar de número não pode calar nada."""
+    """Config editado à mão com texto no lugar de número vale o de fábrica."""
     mix = VoiceMix(levels={"car": "alto", "track": None})
     assert mix.level("car") == VOLUME_MAX
-    assert mix.level("track") == VOLUME_MAX
-    return "valor inválido vale cheio"
+    assert mix.level("track") == 0
+    return "valor inválido vale o de fábrica"
+
+
+def test_de_fabrica_so_fala_o_que_tem_lugar():
+    """
+    "A única coisa que ele fala é punta-taco": conversa sobre a volta inteira
+    nasce muda, e o que diz qual curva, ou não pode esperar, nasce audível.
+    """
+    mix = VoiceMix()
+    for chave in ("coach_cue:5", "coach_exit:5", "coach_ok:5", "lap:debrief",
+                  "fuel", "tyre_hot:0", "damage", "flag:AMARELA", "penalty",
+                  "cut", "limiter", "last_lap:20"):
+        assert mix.volume_for(chave) == VOLUME_MAX, chave
+    for chave in ("lap:punta_taco", "lap:brake_abrupt", "lap:brake_jitter",
+                  "lap:overlap", "lap:understeer", "lap:abs", "abs", "tc",
+                  "delta", "sector:1", "lap:sector_ok", "best_lap",
+                  "theoretical_ceiling", "track_temp", "wind"):
+        assert mix.volume_for(chave) is None, chave
+    # Quem quiser ouvir sobe o fader, e a escolha é gravada
+    mix.set_level("driving", VOLUME_MAX)
+    assert VoiceMix.from_dict(mix.to_dict()).volume_for("lap:brake_abrupt") == VOLUME_MAX
+    return "curvas, carro e bandeiras"
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +221,9 @@ def test_grava_so_o_que_foi_mexido():
     assert mix.to_dict() == {}
     mix.set_level("car", 0)
     mix.set_level("track", 40)
-    mix.set_level("pace", VOLUME_MAX)          # mexido e devolvido ao cheio
+    mix.set_level("coach_cue", 10)
+    mix.set_level("coach_cue", VOLUME_MAX)     # mexido e devolvido
+    mix.set_level("pace", 0)                   # é o de fábrica
     assert mix.to_dict() == {"car": 0, "track": 40}, mix.to_dict()
     return "só car e track vão para o disco"
 
@@ -291,7 +317,8 @@ for nome, fn in [
     ("volume nunca zera por arredondamento",
      test_volume_nunca_vira_zero_por_arredondamento),
     ("níveis fora da faixa são contidos", test_niveis_fora_da_faixa_sao_contidos),
-    ("nível corrompido cai no máximo", test_nivel_corrompido_cai_no_maximo),
+    ("nível corrompido cai no de fábrica", test_nivel_corrompido_cai_no_maximo),
+    ("de fábrica só fala o que tem lugar", test_de_fabrica_so_fala_o_que_tem_lugar),
     ("grava só o que foi mexido", test_grava_so_o_que_foi_mexido),
     ("ida e volta pelo disco", test_ida_e_volta_pelo_disco),
     ("canal desconhecido no arquivo é ignorado",

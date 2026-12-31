@@ -41,12 +41,20 @@ import re
 from typing import List, Optional
 
 from core import corner_analysis as ca
+from core import corner_diagnosis as cd
 from core import driving_analysis as da
 
 #: Números decimais no texto falado: em português quem lê "0.42" fala "zero
 #: PONTO quarenta e dois", que soa errado. Com vírgula, o sintetizador lê
 #: "zero vírgula quarenta e dois".
 _DECIMAL_RE = re.compile(r"(\d)\.(\d)")
+_LAP_TIME_RE = re.compile(r"\b(\d+):(\d)(\d)\.(\d)\b")
+
+
+def _spoken_lap_time(m) -> str:
+    minuto, dezena, unidade, decimo = m.groups()
+    segundos = f"zero {unidade}" if dezena == "0" else dezena + unidade
+    return f"{minuto} {segundos} e {decimo}"
 
 # ---------------------------------------------------------------------------
 # Severidade
@@ -79,22 +87,17 @@ BEST_LAP_ZONE = 0.93
 
 #: Ignora ruído: curva com menos que isto de diferença não rende conselho.
 MIN_CORNER_LOSS_S = 0.05
-#: Quantas curvas comentar no balanço da volta.
-MAX_CORNER_ADVICE = 3
+#: Perda a partir da qual a curva entra no resumo falado (s), e quantas entram.
+#: O painel lista todas; no ouvido, três curvas são uma lista que ninguém guarda.
+DEBRIEF_LOSS_S = 0.08
+DEBRIEF_CORNERS = 2
+#: Diferença de tempo de volta que ainda é "igual" (s).
+LAP_TIE_S = 0.05
 
-# --- Curva ---
-#: Diferença de V_min que já explica perda de tempo (km/h).
-VMIN_DIFF_KMH = 2.0
-#: Diferença de velocidade de saída que vale comentar (km/h).
-VEXIT_DIFF_KMH = 3.0
-#: Diferença de ponto de frenagem que conta como "freou antes/depois" (m).
-BRAKE_DIFF_M = 8.0
-#: Abaixo disto o ponto de freio está certo — é ajuste fino, não erro (m).
+# --- Curva (as causas da perda moram em core/corner_diagnosis.py) ---
+#: Abaixo de cd.BRAKE_DIFF_M o ponto de freio está certo; daqui até lá é ajuste
+#: fino, e não erro (m).
 BRAKE_FINE_M = 4.0
-#: Diferença de ponto de retomada que conta como "acelerou depois" (m).
-THROTTLE_DIFF_M = 10.0
-#: Desvio médio de traçado que já é sair da linha (m).
-LINE_DEVIATION_M = 1.5
 
 # --- Pedais e volante ---
 #: Fração das freadas com os dois pés que caracteriza pé preso.
@@ -107,8 +110,6 @@ BRAKE_ABRUPT_FRACTION = 0.40
 UNDERSTEER_FRACTION = 0.35
 #: Volante quanto mais rápido que a referência já é "brusco".
 STEER_ROUGH_RATIO = 1.25
-#: ...e quanto mais lento já merece elogio.
-STEER_SMOOTH_RATIO = 0.92
 
 # --- Motor ---
 #: Fração das trocas feitas cedo que vira conselho.
@@ -178,6 +179,10 @@ MIN_SPEAK_GAP_S = 3.5
 # Modelo
 # ---------------------------------------------------------------------------
 
+#: Chave do resumo falado de fim de volta (ver `RaceEngineer.lap_debrief`)
+LAP_DEBRIEF = "lap:debrief"
+
+
 @dataclasses.dataclass
 class Advice:
     """Um recado do engenheiro."""
@@ -204,8 +209,10 @@ class Advice:
 
         Só troca o separador decimal por vírgula: é o que faz o sintetizador
         ler "zero vírgula quarenta e dois" em vez de "zero ponto quatro dois".
+        E tempo de volta sai como o piloto fala: "um trinta e dois e quatro".
         """
-        return _DECIMAL_RE.sub(r"\1,\2", self.text)
+        texto = _LAP_TIME_RE.sub(_spoken_lap_time, self.text)
+        return _DECIMAL_RE.sub(r"\1,\2", texto)
 
     def __str__(self) -> str:
         return self.display
@@ -213,6 +220,11 @@ class Advice:
 
 def _fmt_s(value: float) -> str:
     return f"{value:+.3f}s"
+
+
+def _capital(text: str) -> str:
+    """Só a primeira letra: `capitalize` baixaria o resto da frase."""
+    return text[:1].upper() + text[1:]
 
 
 def _ordinal_setor(i: int) -> str:
@@ -336,15 +348,24 @@ class RaceEngineer:
 
         Ordem de importância para quem está dirigindo:
           1. qualquer coisa crítica (bandeira, pneu estourando, combustível);
-          2. a curva onde mais tempo foi perdido, que é a informação que muda
-             a próxima volta;
+          2. o resumo da volta, ou a curva onde mais tempo foi perdido, que é a
+             informação que muda a próxima volta;
           3. o que sobrar, na ordem em que já veio.
         """
         picked: List[Advice] = []
+        # O resumo já diz o tempo e as curvas: repetir uma delas em seguida
+        # seria ouvir a mesma coisa duas vezes.
+        debrief = next((a for a in advices if a.key == LAP_DEBRIEF), None)
+        if debrief is not None:
+            advices = [a for a in advices
+                       if not a.key.startswith(("corner:", "corner_ok:",
+                                                "coach_summary", LAP_DEBRIEF))]
 
         criticos = [a for a in advices if a.severity == CRITICAL]
         if criticos:
             picked.append(criticos[0])
+        if debrief is not None:
+            picked.append(debrief)
 
         curvas = [a for a in advices
                   if a.key.startswith("corner:") and a.time_at_stake > 0]
@@ -660,15 +681,15 @@ class RaceEngineer:
     # -----------------------------------------------------------------
 
     def analyze_lap(self, comparisons: list, lap_telemetry: dict = None,
-                    state=None, lap_time_str: str = "",
-                    lap_delta_s: float = None, ref_telemetry: dict = None,
+                    state=None, ref_telemetry: dict = None,
                     sector_times_ms: list = None,
                     ref_sector_times_ms: list = None) -> List[Advice]:
         """
         Balanço da volta que fechou.
 
         `comparisons` é a lista de CornerComparison de core.corner_analysis —
-        é dela que sai o "onde" e o "por quê" das curvas. `lap_telemetry` e
+        é dela que sai o "onde" e o "por quê" das curvas. O tempo da volta e o
+        que vai para a voz ficam em `lap_debrief`. `lap_telemetry` e
         `ref_telemetry` são os canais brutos das duas voltas, de onde saem as
         medidas de pedal, volante, marcha e traçado. `state` dá o RPM máximo do
         carro e o contexto de corrida.
@@ -678,23 +699,6 @@ class RaceEngineer:
         ref = da.LapChannels(ref_telemetry or {}) if ref_telemetry else None
         track_length = (getattr(state, "track_length", 0.0) if state else 0.0) \
             or lap.lap_length_m
-
-        # --- Resumo da volta ---
-        if lap_delta_s is not None and lap_time_str:
-            # Duas casas na fala (três milésimos ditos em voz alta viram
-            # ladainha); o detalhe do painel mantém a precisão cheia
-            if lap_delta_s <= -0.001:
-                out.append(Advice(
-                    key="lap:melhor", severity=INFO,
-                    text=f"Boa volta! {abs(lap_delta_s):.2f} segundos abaixo da referência",
-                    detail=f"{lap_time_str} ({_fmt_s(lap_delta_s)})",
-                    kind="lap", time_at_stake=abs(lap_delta_s)))
-            elif lap_delta_s > 0.001:
-                out.append(Advice(
-                    key="lap:pior", severity=INFO,
-                    text=f"Perdemos {lap_delta_s:.2f} segundos pra referência nessa volta",
-                    detail=f"{lap_time_str} ({_fmt_s(lap_delta_s)})",
-                    kind="lap", time_at_stake=lap_delta_s))
 
         out.extend(self._sector_advice(sector_times_ms, ref_sector_times_ms))
         out.extend(self._corner_advice(comparisons, lap, ref, track_length))
@@ -714,8 +718,11 @@ class RaceEngineer:
         if state is not None:
             out.extend(self._race_advice(state))
 
-        # Ordena por severidade e, dentro dela, pelo tempo em jogo
-        out.sort(key=lambda a: (_SEVERITY_ORDER.get(a.severity, 9),
+        # O que é urgente, depois as curvas, depois os vícios da volta inteira:
+        # é curva por curva que se acha tempo. Dentro disso, o tempo em jogo.
+        out.sort(key=lambda a: (a.severity != CRITICAL,
+                                not a.key.startswith("corner"),
+                                _SEVERITY_ORDER.get(a.severity, 9),
                                 -a.time_at_stake))
         return out
 
@@ -774,7 +781,7 @@ class RaceEngineer:
         else:
             out.append(Advice(
                 key="lap:sector_ok", severity=INFO,
-                text=f"{resumo}. Volta bem distribuída",
+                text=resumo,
                 detail=numeros, kind="lap"))
 
         # Ponto forte: só depois de algumas voltas, senão é sorte, não padrão.
@@ -782,8 +789,7 @@ class RaceEngineer:
         if forte is not None:
             out.append(Advice(
                 key=f"lap:sector_forte:{forte + 1}", severity=INFO,
-                text=(f"O {_ordinal_setor(forte + 1)} é seu ponto forte, "
-                      "é de lá que sai o tempo. Aproveita"),
+                text=f"O {_ordinal_setor(forte + 1)} é o seu ponto forte",
                 detail=f"média de {self._sector_mean(forte):+.3f}s "
                        f"em {len(self._sector_history)} voltas",
                 kind="lap"))
@@ -810,169 +816,158 @@ class RaceEngineer:
 
     # -- curvas -----------------------------------------------------------
 
+    @staticmethod
+    def _causes(cmp_, lap: "da.LapChannels", ref: Optional["da.LapChannels"],
+                track_length: float) -> List["cd.Cause"]:
+        """
+        As causas da perda na curva, com o que só as voltas inteiras contam:
+        se a referência passa de gás cheio ali, e quanto o traçado se afastou.
+        """
+        if ref is None or not len(lap) or not len(ref) or not track_length:
+            return cd.diagnose(cmp_)
+        flat = (da.is_flat_out(ref, *ref.corner_window(cmp_.corner, track_length))
+                and da.is_flat_out(lap, *lap.corner_window(cmp_.corner,
+                                                           track_length)) is False)
+        line = da.line_deviation_m(lap, ref, cmp_.corner.start * track_length,
+                                   cmp_.corner.end * track_length)
+        return cd.diagnose(cmp_, flat_out=flat, line_m=line)
+
     def _corner_advice(self, comparisons: list, lap: "da.LapChannels",
                        ref: Optional["da.LapChannels"],
                        track_length: float) -> List[Advice]:
-        """Onde o tempo foi perdido e o que, na pilotagem, explica a perda."""
-        perdas = [c for c in (comparisons or [])
-                  if c.delta_time is not None and c.delta_time > MIN_CORNER_LOSS_S]
-        perdas.sort(key=lambda c: -c.delta_time)
+        """
+        Curva por curva: quanto se perdeu, por quê, e o que fazer.
 
+        Entram todas as que custaram tempo, da pior para a menor. É o painel de
+        texto, e ele existe para ser lido parado; para o ouvido há o resumo.
+        """
         out = []
-        for cmp_ in perdas[:MAX_CORNER_ADVICE]:
-            nome = ca.corner_label(cmp_.corner)
-            proprio = ca.corner_detail_name(cmp_.corner)
-            causas, dicas, numeros = [], [], []
-
-            d_vmin = cmp_.delta_v_min
-            if d_vmin is not None and d_vmin <= -VMIN_DIFF_KMH:
-                alvo = cmp_.ref.v_min if cmp_.ref else None
-                causas.append(f"entrou {abs(d_vmin):.0f} por hora mais devagar")
-                dicas.append(f"tenta chegar a {alvo:.0f} no ápice" if alvo
-                             else "carrega menos freio no meio da curva")
-                numeros.append(f"V.min {cmp_.lap.v_min:.0f} km/h ({d_vmin:+.1f})")
-
-            d_brake = cmp_.delta_braking_m
-            if d_brake is not None:
-                if d_brake <= -BRAKE_DIFF_M:
-                    causas.append(f"freou {abs(d_brake):.0f} metros antes")
-                    dicas.append("atrasa a freada")
-                    numeros.append(f"freio {d_brake:+.0f} m")
-                elif d_brake >= BRAKE_DIFF_M:
-                    causas.append(f"freou {d_brake:.0f} metros depois")
-                    dicas.append("antecipa a freada pra não perder o ápice")
-                    numeros.append(f"freio {d_brake:+.0f} m")
-                elif abs(d_brake) >= BRAKE_FINE_M:
-                    # Ponto de freio praticamente certo: é ajuste fino, e vale
-                    # dizer isso — o piloto para de mexer no que já está bom.
-                    lado = "antecipa" if d_brake > 0 else "atrasa"
-                    dicas.append(f"ponto de freio bom, só {lado} uns "
-                                 f"{abs(d_brake):.0f} metros")
-                    numeros.append(f"freio {d_brake:+.0f} m")
-
-            d_thr = cmp_.delta_throttle_m
-            if d_thr is not None and d_thr >= THROTTLE_DIFF_M:
-                causas.append(f"acelerou {d_thr:.0f} metros depois")
-                dicas.append("abre o gás mais cedo na saída")
-                numeros.append(f"retomada {d_thr:+.0f} m")
-
-            causas, dicas, numeros = self._corner_channels(
-                cmp_, lap, ref, track_length, causas, dicas, numeros)
-
+        for cmp_ in comparisons or []:
             perda = cmp_.delta_time
-            if causas:
-                texto = (f"{nome}: perdeu {perda:.2f} segundos, "
-                         + " e ".join(causas[:2]) + ". "
-                         + (dicas[0].capitalize() if dicas else ""))
-            elif dicas:
-                texto = f"{nome}: perdeu {perda:.2f} segundos. {dicas[0].capitalize()}"
-            else:
-                texto = f"{nome}: perdeu {perda:.2f} segundos"
-
-            severidade = ATTENTION if perda >= 0.15 else INFO
+            if perda is None or abs(perda) <= MIN_CORNER_LOSS_S:
+                continue
+            nome = ca.corner_label(cmp_.corner)
             # O nome próprio da curva, quando a pista tem mapeamento com
             # nomes, entra no DETALHE: no painel dá tempo de ler "Ferradura" e
             # associar ao número que foi dito. Na fala ele só atrapalharia.
-            detalhe = " | ".join(([proprio] if proprio else []) + numeros)
-            out.append(Advice(key=f"corner:{cmp_.corner.index}", severity=severidade,
-                              text=texto.strip(), detail=detalhe,
-                              corner=cmp_.corner.index, kind="lap",
-                              time_at_stake=perda))
+            proprio = ca.corner_detail_name(cmp_.corner)
+            numeros = [proprio] if proprio else []
 
-        # Reforço positivo: a curva em que mais ganhou — e POR QUÊ, que é o que
-        # o piloto precisa para repetir de propósito em vez de por acaso.
-        ganhos = [c for c in (comparisons or [])
-                  if c.delta_time is not None and c.delta_time < -MIN_CORNER_LOSS_S]
-        if ganhos:
-            melhor = min(ganhos, key=lambda c: c.delta_time)
-            nome = ca.corner_label(melhor.corner)
-            motivo, numeros = self._corner_praise(melhor, lap, ref, track_length)
+            if perda < 0:
+                motivo = self._gain_reason(cmp_)
+                out.append(Advice(
+                    key=f"corner_ok:{cmp_.corner.index}", severity=INFO,
+                    text=(f"{nome}: ganhou {-perda:.2f} segundos"
+                          + (f", {motivo}" if motivo else "")),
+                    detail=" | ".join(numeros + [_fmt_s(perda)]),
+                    corner=cmp_.corner.index, kind="lap", time_at_stake=-perda))
+                continue
+
+            texto = f"{nome}: perdeu {perda:.2f} segundos"
+            if perda <= cd.MAX_TECHNIQUE_LOSS_S:
+                causas = self._causes(cmp_, lap, ref, track_length)
+                numeros += [c.detail for c in causas]
+                d_brake = cmp_.delta_braking_m
+                if causas:
+                    texto += ", " + " e ".join(c.what for c in causas[:2])
+                    if causas[0].fix:
+                        texto += f". {_capital(causas[0].fix)}"
+                elif d_brake is not None and abs(d_brake) >= BRAKE_FINE_M:
+                    # Ponto de freio praticamente certo: é ajuste fino, e vale
+                    # dizer isso — o piloto para de mexer no que já está bom.
+                    texto += (". Ponto de freio bom, só "
+                              f"{'antecipa' if d_brake > 0 else 'atrasa'} uns "
+                              f"{abs(d_brake):.0f} metros")
+                    numeros.append(f"freio {d_brake:+.0f} m")
+            else:
+                # Rodada, escapada ou tráfego: o porquê o piloto já sabe
+                numeros.append("erro ou tráfego")
             out.append(Advice(
-                key=f"corner_ok:{melhor.corner.index}", severity=INFO,
-                text=(f"{nome} tá ótima, ganhou {abs(melhor.delta_time):.2f} segundos"
-                      + (f", {motivo}" if motivo else "") + ". Continua assim"),
-                detail=" | ".join([_fmt_s(melhor.delta_time)] + numeros),
-                corner=melhor.corner.index, kind="lap",
-                time_at_stake=abs(melhor.delta_time)))
+                key=f"corner:{cmp_.corner.index}",
+                severity=ATTENTION if perda >= 0.15 else INFO,
+                text=texto, detail=" | ".join(numeros),
+                corner=cmp_.corner.index, kind="lap", time_at_stake=perda))
         return out
 
-    def _corner_praise(self, cmp_, lap, ref, track_length):
-        """O que explicou o GANHO: saída mais rápida ou linha mais colada."""
-        if ref is None or not len(lap) or not track_length:
-            return "", []
+    @staticmethod
+    def _gain_reason(cmp_) -> str:
+        """De onde veio o ganho — é o que o piloto precisa para repetir."""
+        saida, saida_ref = cmp_.lap.exit_speed, cmp_.ref.exit_speed
+        if saida is not None and saida_ref is not None \
+                and saida - saida_ref >= cd.EXIT_DIFF_KMH:
+            return f"saiu {saida - saida_ref:.0f} por hora mais rápido"
+        d_vmin = cmp_.delta_v_min
+        if d_vmin is not None and d_vmin >= cd.VMIN_DIFF_KMH:
+            return f"passou {d_vmin:.0f} por hora mais rápido no ápice"
+        d_brake = cmp_.delta_braking_m
+        if d_brake is not None and d_brake >= cd.BRAKE_DIFF_M:
+            return f"freou {d_brake:.0f} metros mais dentro"
+        return ""
 
-        fim_m = cmp_.corner.end * track_length
-        v_saida = da.speed_at(lap, fim_m)
-        v_saida_ref = da.speed_at(ref, fim_m)
-        if (v_saida is not None and v_saida_ref is not None
-                and v_saida - v_saida_ref >= VEXIT_DIFF_KMH):
-            return ("saiu {:.0f} por hora mais rápido".format(v_saida - v_saida_ref),
-                    [f"saída {v_saida:.0f} km/h (+{v_saida - v_saida_ref:.0f})"])
-
-        desvio = da.line_deviation_m(lap, ref, cmp_.corner.start * track_length,
-                                     fim_m)
-        if desvio is not None and desvio < LINE_DEVIATION_M / 2:
-            return "trajetória colada no ápice", [f"traçado {desvio:.1f} m da referência"]
-        return "", []
-
-    def _corner_channels(self, cmp_, lap, ref, track_length,
-                         causas, dicas, numeros):
+    def lap_debrief(self, comparisons: list, lap_time_str: str,
+                    lap_delta_s: float = None, *, valid: bool = True,
+                    cuts: list = None, corners: list = None,
+                    track_length: float = 0.0, lap_telemetry: dict = None,
+                    ref_telemetry: dict = None) -> List[Advice]:
         """
-        O que só os canais brutos contam sobre a curva: marcha no ápice,
-        velocidade de saída, traçado e curva de gás cheio.
+        O resumo falado da volta: o tempo dela e as curvas que mais custaram.
 
-        Tudo aqui é opcional — ghost antigo não tem marcha nem coordenada, e
-        nesse caso o conselho continua valendo com o que dá para medir.
+        `comparisons` é cada curva contra o alvo dela (ver
+        `LiveCoach.against_targets`). Devolve a mesma frase em versões, da mais
+        completa para a mais curta: quem fala escolhe a que cabe antes da
+        próxima freada. Lista vazia para volta sem tempo.
         """
-        if not len(lap) or not track_length:
-            return causas, dicas, numeros
+        m = re.match(r"(\d+:\d\d\.\d)", lap_time_str or "")
+        if not m:
+            return []
+        inicio = m.group(1)
+        perdas = sorted((c for c in (comparisons or [])
+                         if c.delta_time is not None
+                         and c.delta_time >= DEBRIEF_LOSS_S),
+                        key=lambda c: -c.delta_time)[:DEBRIEF_CORNERS]
+        melhorou = False
+        if not valid:
+            onde = self._onde(corners, track_length, cuts[0]) if cuts else ""
+            inicio += (f", não vale: saiu da pista{onde}" if cuts
+                       else ", não vale: volta suja")
+        elif lap_delta_s is not None:
+            if abs(lap_delta_s) < LAP_TIE_S:
+                inicio += ", igual à referência"
+            else:
+                melhorou = lap_delta_s < 0
+                inicio += (f", melhorou {cd.tenths(lap_delta_s)}" if melhorou
+                           else f", {cd.tenths(lap_delta_s)} atrás")
+        if valid and lap_delta_s is None and not comparisons:
+            inicio = (f"Primeira volta na conta, {inicio}. "
+                      "Da próxima em diante eu digo curva por curva")
+        elif comparisons and not perdas:
+            inicio += ". Nenhuma curva passou de 1 décimo"
 
-        i0, i1 = lap.corner_window(cmp_.corner, track_length)
-        fim_m = cmp_.corner.end * track_length
+        lap = da.LapChannels(lap_telemetry or {})
+        ref = da.LapChannels(ref_telemetry) if ref_telemetry else None
+        trechos = []
+        for c in perdas:
+            nome = ca.corner_label(c.corner)
+            verbo = "" if trechos else ("Ainda tem " if melhorou else "Perdeu ")
+            trecho = (f"{verbo}{cd.tenths(c.delta_time)} "
+                      f"{ca.corner_article(nome)} {nome}")
+            causas = (self._causes(c, lap, ref, track_length)
+                      if c.delta_time <= cd.MAX_TECHNIQUE_LOSS_S else [])
+            if causas:
+                trecho += f", {causas[0].what}"
+                # "Freou 12 metros antes" já diz o que fazer; o resto precisa
+                # da ordem junto.
+                if not trechos and causas[0].fix and not causas[0].self_evident:
+                    trecho += f": {causas[0].fix}"
+            trechos.append(trecho)
 
-        # --- Curva de gás cheio que virou freada ---
-        if ref is not None and len(ref):
-            j0, j1 = ref.corner_window(cmp_.corner, track_length)
-            ref_flat = da.is_flat_out(ref, j0, j1)
-            lap_flat = da.is_flat_out(lap, i0, i1)
-            if ref_flat and lap_flat is False:
-                causas.append("freou numa curva que é de gás cheio")
-                dicas.append("essa curva é sem freio, dá pra passar inteiro")
-                numeros.append("referência: sem freio")
-
-        # --- Marcha no ápice ---
-        if cmp_.lap.v_min_m is not None:
-            marcha = da.gear_at(lap, cmp_.lap.v_min_m)
-            marcha_ref = (da.gear_at(ref, cmp_.ref.v_min_m)
-                          if ref is not None and cmp_.ref
-                          and cmp_.ref.v_min_m is not None else None)
-            if marcha and marcha_ref and marcha != marcha_ref:
-                causas.append(f"passou de {marcha}ª onde a referência usa {marcha_ref}ª")
-                dicas.append(f"tenta a {marcha_ref}ª nessa curva")
-                numeros.append(f"marcha {marcha}ª x {marcha_ref}ª")
-
-        # --- Velocidade de saída ---
-        if ref is not None and len(ref):
-            v_saida = da.speed_at(lap, fim_m)
-            v_saida_ref = da.speed_at(ref, fim_m)
-            if v_saida is not None and v_saida_ref is not None:
-                d_saida = v_saida - v_saida_ref
-                if d_saida <= -VEXIT_DIFF_KMH:
-                    causas.append(f"saiu {abs(d_saida):.0f} por hora mais devagar")
-                    dicas.append("a saída dessa curva se paga na reta inteira")
-                    numeros.append(f"saída {v_saida:.0f} km/h ({d_saida:+.0f})")
-                elif d_saida >= VEXIT_DIFF_KMH:
-                    numeros.append(f"saída {v_saida:.0f} km/h ({d_saida:+.0f})")
-
-        # --- Traçado ---
-        if ref is not None:
-            desvio = da.line_deviation_m(lap, ref, cmp_.corner.start * track_length,
-                                         fim_m)
-            if desvio is not None and desvio >= LINE_DEVIATION_M:
-                causas.append(f"passou {desvio:.1f} metros fora da linha da referência")
-                dicas.append("cola mais no ápice")
-                numeros.append(f"traçado {desvio:.1f} m fora")
-        return causas, dicas, numeros
+        versoes = [". E ".join(trechos[:n]) for n in range(len(trechos), 0, -1)]
+        textos = [f"{inicio}. {v}" for v in versoes] or [inicio]
+        detalhe = lap_time_str + (f" ({_fmt_s(lap_delta_s)})"
+                                  if valid and lap_delta_s is not None else "")
+        return [Advice(key=LAP_DEBRIEF, severity=INFO, text=t, detail=detalhe,
+                       kind="lap", time_at_stake=abs(lap_delta_s or 0.0))
+                for t in textos]
 
     # -- onde ------------------------------------------------------------
 
@@ -1045,12 +1040,6 @@ class RaceEngineer:
                             + (f" aos {pt_report.worst_drop_m:.0f} m" if pt_report.worst_drop_m else "")),
                     corner=self._corner_index(corners, track_length, pt_report.worst_drop_m),
                     kind="lap", time_at_stake=0.15))
-            elif pt_report.clean_blips >= 2 and pt_report.unstable_blips == 0:
-                out.append(Advice(
-                    key="lap:punta_taco", severity=INFO,
-                    text="Punta-taco muito bem executado nas reduções. Pressão no freio firme e blip preciso",
-                    detail=f"{pt_report.matched_blips} reduções com punta-taco limpo",
-                    kind="lap"))
         else:
             overlap = da.brake_throttle_overlap(lap)
             if overlap is not None and overlap >= OVERLAP_FRACTION:
@@ -1190,12 +1179,6 @@ class RaceEngineer:
                     text="Volante mais brusco que a referência. Suaviza a entrada",
                     detail=f"{taxa:.0f} contra {taxa_ref:.0f} graus por segundo",
                     kind="lap", time_at_stake=0.2))
-            elif razao <= STEER_SMOOTH_RATIO and sub is not None and sub < UNDERSTEER_FRACTION:
-                out.append(Advice(
-                    key="lap:steer_smooth", severity=INFO,
-                    text="Boa suavidade no volante essa volta",
-                    detail=f"{taxa:.0f} contra {taxa_ref:.0f} graus por segundo",
-                    kind="lap"))
         return out
 
     # -- motor ------------------------------------------------------------

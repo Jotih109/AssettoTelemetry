@@ -1885,9 +1885,10 @@ class EngineerPanel(BaseCard):
     Uma lista de recados, o mais recente no topo, com a cor indicando a
     urgência. O seletor de modo decide QUANDO o engenheiro fala:
 
-        Fim de volta — o balanço da volta que acabou (padrão)
-        Ao vivo      — avisos com o carro na pista (roda travando, pneu, bandeira)
-        Sob demanda  — só quando você clica em ANALISAR
+        Fim de volta  — só o resumo da volta que acabou
+        Curva a curva — cada curva em que se perdeu tempo, na saída dela, a dica
+                        antes das piores, e o resumo no fim da volta (padrão)
+        Sob demanda   — só quando você clica em ANALISAR
 
     O botão de voz liga/desliga a fala sem apagar o texto.
     """
@@ -1914,7 +1915,7 @@ class EngineerPanel(BaseCard):
         control_row.setSpacing(3)
 
         self.combo_mode = QComboBox()
-        self.combo_mode.addItems(["Fim de volta", "Ao vivo", "Sob demanda"])
+        self.combo_mode.addItems(["Fim de volta", "Curva a curva", "Sob demanda"])
         self.combo_mode.setToolTip("Quando o engenheiro deve falar")
         self.combo_mode.setStyleSheet(f"""
             QComboBox {{

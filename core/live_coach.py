@@ -16,23 +16,25 @@ Dois momentos, e só dois:
   executada, e some — não é repetida na mesma volta.
 
 * **Na saída** (~25 m depois do fim da curva): o veredito do que acabou de
-  acontecer, medido nesta volta contra a referência. *"Perdeu 2 décimos ali,
-  entrou devagar."* A sensação ainda está fresca no volante; no fim da volta
-  já não está.
+  acontecer, medido nesta volta contra a referência. *"Perdeu 2 décimos na
+  Curva 4, freou 12 metros antes."* A sensação ainda está fresca no volante; no
+  fim da volta já não está. No treino, toda curva em que se perdeu tempo recebe
+  o seu; em curvas coladas, na primeira reta em que a frase couber.
 
 O que este módulo NÃO faz, de propósito:
 
 * **Não fala entre a freada e a saída.** Da entrada ao ápice o piloto está
   ocupado; voz nessa janela atrapalha em vez de ajudar. Todo recado sai na
   reta anterior ou depois que o carro já está reto de novo.
-* **Não comenta toda curva.** Só as duas em que o piloto mais perde, e só
-  depois de ver o padrão se repetir — opinar sobre uma volta só é chute.
+* **Não dá ordem sobre toda curva.** Na aproximação, só as três em que o piloto
+  mais perde, e só depois de ver o padrão se repetir — opinar sobre uma volta
+  só é chute.
 * **Não fala igual em toda sessão.** Em treino ele conversa; na classificação
   só na volta lançada; na corrida quase cala a boca, porque quem está brigando
   por posição não quer aula de ponto de freada.
 
-As medidas vêm todas de `core/corner_analysis.py`; aqui só mora a decisão de
-QUANDO abrir a boca e COM QUE palavras.
+As medidas vêm de `core/corner_analysis.py` e o porquê, de
+`core/corner_diagnosis.py`; aqui só mora a decisão de QUANDO abrir a boca.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ import dataclasses
 from typing import Dict, List, Optional
 
 from core import corner_analysis as ca
+from core import corner_diagnosis as cd
 from core.race_engineer import Advice, ATTENTION, INFO
 
 
@@ -55,7 +58,7 @@ from core.race_engineer import Advice, ATTENTION, INFO
 #: cabeça dele, seja numa reta longa ou saindo de uma segunda marcha.
 #:
 #: É o piso: frase comprida sai mais cedo, para terminar antes da freada
-#: (ver `_speech_s`).
+#: (ver `speech_s`).
 APPROACH_PREFERRED_LEAD_S = 3.0
 #: Ritmo da voz no ajuste padrão, em palavras por segundo (as "vinte palavras
 #: em cinco segundos" de core/voice.py).
@@ -90,7 +93,7 @@ MIN_SAMPLES = 2
 PROFILE_ALPHA = 0.5
 
 #: Perda na curva que rende veredito na saída (s).
-EXIT_LOSS_S = 0.10
+EXIT_LOSS_S = 0.08
 #: Ganho que rende elogio na saída (s).
 EXIT_GAIN_S = 0.10
 
@@ -113,13 +116,18 @@ LAP_RESET_DROP_M = 100.0
 #: Dois segundos numa curva não é ponto de freada errado: é rodada, escapada,
 #: tráfego ou volta de retorno. O piloto já sabe o que houve, e ouvir "você
 #: perdeu dois segundos ali" depois de rodar é a definição de ruído.
-MAX_MEANINGFUL_LOSS_S = 1.0
+MAX_MEANINGFUL_LOSS_S = cd.MAX_TECHNIQUE_LOSS_S
 
-#: Limiares de causa — os mesmos do balanço de fim de volta, para o coach ao
-#: vivo e o relatório não se contradizerem.
-BRAKE_DIFF_M = 8.0
-VMIN_DIFF_KMH = 2.0
-THROTTLE_DIFF_M = 10.0
+#: Folga entre o fim do veredito e a freada seguinte (s).
+EXIT_ROOM_S = 0.5
+#: Por quanto tempo um veredito que não coube espera uma reta (s). Em curvas
+#: coladas a primeira brecha só vem depois da última: ele diz de que curva está
+#: falando, e ainda dá para lembrar o que se fez nela.
+VERDICT_KEEP_S = 12.0
+
+#: Um corte de pista estraga a medida da curva em que aconteceu e do trecho
+#: logo depois dela (m); as outras curvas da volta continuam valendo.
+CUT_MARGIN_M = 60.0
 
 
 # ---------------------------------------------------------------------------
@@ -135,7 +143,8 @@ MODE_RACE = "race"
 class ModeProfile:
     """Quanto o coach fala em cada tipo de sessão."""
     max_cues_per_lap: int
-    max_feedback_per_lap: int
+    #: Dar o veredito na saída das curvas?
+    verdicts: bool
     #: Perda média mínima para valer uma dica (s)
     min_loss_s: float
     #: Elogiar quando a curva sai boa?
@@ -145,17 +154,17 @@ class ModeProfile:
 
 
 MODE_PROFILES: Dict[str, ModeProfile] = {
-    # Treino: é para isso que ele existe. Conversa.
-    MODE_PRACTICE: ModeProfile(max_cues_per_lap=2, max_feedback_per_lap=2,
+    # Treino: é para isso que ele existe. Toda curva que custou tempo é dita.
+    MODE_PRACTICE: ModeProfile(max_cues_per_lap=3, verdicts=True,
                                min_loss_s=MIN_COACH_LOSS_S, praise=True),
     # Classificação: a volta é uma só. Dica antes da curva sim, veredito não —
     # o piloto não pode gastar atenção com o que já passou.
-    MODE_QUALIFY: ModeProfile(max_cues_per_lap=2, max_feedback_per_lap=0,
+    MODE_QUALIFY: ModeProfile(max_cues_per_lap=2, verdicts=False,
                               min_loss_s=0.10, praise=False,
                               flying_lap_only=True),
     # Corrida: quem está brigando por posição não quer aula. Só a curva onde
     # a perda é grande o bastante para custar a posição.
-    MODE_RACE: ModeProfile(max_cues_per_lap=1, max_feedback_per_lap=0,
+    MODE_RACE: ModeProfile(max_cues_per_lap=1, verdicts=False,
                            min_loss_s=0.20, praise=False),
 }
 
@@ -167,7 +176,9 @@ def mode_for_session(state) -> str:
     tipo = (getattr(state, "session_type", "") or "").strip().lower()
     if "race" in tipo or "corrida" in tipo:
         return MODE_RACE
-    if "qual" in tipo or "hotlap" in tipo:
+    # "Hotlap" fica no treino: é o piloto sozinho contra o relógio, volta após
+    # volta — a sessão em que mais se quer ouvir curva por curva.
+    if "qual" in tipo:
         return MODE_QUALIFY
     return MODE_PRACTICE
 
@@ -176,14 +187,11 @@ def mode_for_session(state) -> str:
 # O que o piloto vem fazendo em cada curva
 # ---------------------------------------------------------------------------
 
-#: Causas possíveis, em ordem de prioridade. O ponto de freada vem primeiro
-#: porque ele é a raiz das outras duas: quem freia cedo chega devagar no ápice
-#: e demora a abrir o gás. Corrigir a freada costuma resolver o resto sozinho.
-CAUSE_BRAKE_EARLY = "brake_early"
-CAUSE_BRAKE_LATE = "brake_late"
-CAUSE_VMIN = "vmin"
-CAUSE_THROTTLE = "throttle"
-CAUSE_NONE = ""
+CAUSE_BRAKE_EARLY = cd.BRAKE_EARLY
+CAUSE_BRAKE_LATE = cd.BRAKE_LATE
+CAUSE_VMIN = cd.VMIN
+CAUSE_THROTTLE = cd.THROTTLE
+CAUSE_NONE = cd.NONE
 
 
 @dataclasses.dataclass
@@ -212,6 +220,7 @@ class CornerProfile:
     streak: int = 0
     cause: str = CAUSE_NONE
     cause_value: float = 0.0
+    cause_target: Optional[float] = None
     #: Melhor tempo que o PRÓPRIO piloto já fez neste trecho (s), e as
     #: medidas daquela passagem. É o "você já fez melhor aqui".
     best_section_s: Optional[float] = None
@@ -252,7 +261,8 @@ class CornerProfile:
         minimo = 1 if self.seeded else MIN_SAMPLES
         return self.samples >= minimo and self.avg_loss_s >= MIN_COACH_LOSS_S
 
-    def observe(self, delta_time: float, cause: str, cause_value: float) -> None:
+    def observe(self, delta_time: float, cause: str, cause_value: float,
+                cause_target: float = None) -> None:
         self.samples += 1
         if self.samples == 1:
             self.avg_loss_s = delta_time
@@ -267,51 +277,30 @@ class CornerProfile:
         # tinha acabado de corrigir.
         self.cause = cause if perdeu else CAUSE_NONE
         self.cause_value = cause_value if perdeu else 0.0
+        self.cause_target = cause_target if perdeu else None
 
 
 def dominant_cause(cmp_: "ca.CornerComparison"):
     """
     A causa que explica a perda naquela curva, e o número dela.
 
-    Uma curva mal feita costuma acusar as três coisas ao mesmo tempo — freou
-    cedo, chegou devagar no ápice, demorou a abrir o gás. Dizer as três é
-    inútil no meio de uma reta: o piloto precisa de UMA coisa para mudar.
+    Uma curva mal feita costuma acusar várias coisas ao mesmo tempo — freou
+    cedo, chegou devagar no ápice, demorou a abrir o gás. Dizer todas é inútil
+    no meio de uma reta: o piloto precisa de UMA coisa para mudar.
     """
-    d_brake = cmp_.delta_braking_m
-    if d_brake is not None:
-        if d_brake <= -BRAKE_DIFF_M:
-            return CAUSE_BRAKE_EARLY, abs(d_brake)
-        if d_brake >= BRAKE_DIFF_M:
-            return CAUSE_BRAKE_LATE, d_brake
-
-    d_vmin = cmp_.delta_v_min
-    if d_vmin is not None and d_vmin <= -VMIN_DIFF_KMH:
-        return CAUSE_VMIN, abs(d_vmin)
-
-    d_thr = cmp_.delta_throttle_m
-    if d_thr is not None and d_thr >= THROTTLE_DIFF_M:
-        return CAUSE_THROTTLE, d_thr
-
-    return CAUSE_NONE, 0.0
+    causas = cd.diagnose(cmp_)
+    return (causas[0].key, causas[0].value) if causas else (CAUSE_NONE, 0.0)
 
 
-def _decimos(seconds: float) -> str:
-    """
-    Tempo curto em palavras que se ouvem bem no volante.
-
-    "2 décimos" entra melhor que "0,21 segundos" — e a precisão que o piloto
-    perde aqui não muda nada no que ele vai fazer na curva seguinte.
-    """
-    s = abs(seconds)
-    if s >= 1.0:
-        return f"{s:.1f} segundos".replace(".", ",")
-    d = int(round(s * 10))
-    if d <= 0:
-        return "quase nada"
-    return "1 décimo" if d == 1 else f"{d} décimos"
+_decimos = cd.tenths
 
 
-def _speech_s(text: str) -> float:
+def _speed_ms(state) -> float:
+    """Velocidade em m/s, com um piso para as contas de tempo não explodirem."""
+    return max(20.0, float(getattr(state, "speed_kmh", 0.0) or 0.0) / 3.6)
+
+
+def speech_s(text: str) -> float:
     """Quanto tempo a voz leva para dizer a frase, em segundos."""
     return len(text.split()) / SPEECH_WORDS_PER_S
 
@@ -324,9 +313,8 @@ def _speech_s(text: str) -> float:
 class _LapState:
     """O que o coach já disse numa volta — e o que ele sabe sobre ela."""
     cued: set = dataclasses.field(default_factory=set)
-    fed_back: set = dataclasses.field(default_factory=set)
+    measured: set = dataclasses.field(default_factory=set)
     cues: int = 0
-    feedbacks: int = 0
     touched_pits: bool = False
     telemetry: dict = dataclasses.field(default_factory=dict)
 
@@ -350,6 +338,10 @@ class LiveCoach:
 
         self._last_distance = -1.0
         self._last_spoke_at = -999.0
+        #: Até quando a voz está ocupada com outro recado (ver `hold_until`)
+        self._quiet_until = -999.0
+        #: Vereditos medidos e ainda não ditos: (quando, versões da frase)
+        self._verdicts: List[tuple] = []
         self._ref_signature = None
         self._bests_dirty = False
         # A pista é um círculo e as janelas de fala atravessam a linha: a dica
@@ -369,12 +361,14 @@ class LiveCoach:
         self._bests_dirty = False
         self.reset_lap()
         self._last_spoke_at = -999.0
+        self._quiet_until = -999.0
 
     def reset_lap(self) -> None:
         """Zera só o estado da volta: o aprendizado das curvas continua."""
         self._lap = _LapState()
         self._prev_lap = _LapState()
         self._next_lap = _LapState()
+        self._verdicts = []
 
     def _turn_lap(self) -> None:
         """Cruzou a linha: a volta em curso vira a anterior."""
@@ -494,21 +488,28 @@ class LiveCoach:
     # -- aprendizado ---------------------------------------------------------
 
     def on_lap_completed(self, comparisons: List["ca.CornerComparison"],
-                         pit_lap: bool = False, valid: bool = True) -> None:
+                         pit_lap: bool = False, valid: bool = True,
+                         cuts: List[float] = None) -> None:
         """
         Atualiza o perfil de cada curva com o que a volta que fechou mostrou.
 
         Alimentado pela MESMA comparação que gera a tabela curva a curva, para
         o coach ao vivo e o painel nunca discordarem sobre onde o tempo foi.
 
-        Volta de box e volta com corte de pista são IGNORADAS. Uma volta de
-        retorno aos boxes é vinte segundos mais lenta: aprendendo com ela, o
-        coach concluía que o piloto perdia dois segundos em cada curva da
-        pista, e passava a repetir isso em todas as retas da volta seguinte.
+        Volta de box é IGNORADA. Uma volta de retorno aos boxes é vinte
+        segundos mais lenta: aprendendo com ela, o coach concluía que o piloto
+        perdia dois segundos em cada curva da pista, e passava a repetir isso
+        em todas as retas da volta seguinte.
+
+        De uma volta com corte de pista, ficam de fora as curvas em que ele
+        aconteceu (`cuts`, em metros): três rodas na grama na Curva 5 não dizem
+        nada contra a Curva 9. Sem saber onde foi, fica de fora a volta toda.
         """
-        if pit_lap or not valid:
+        if pit_lap or (not valid and not cuts):
             return
         for cmp_ in (comparisons or []):
+            if not valid and self._was_cut(cmp_.corner, cuts):
+                continue
             idx = cmp_.corner.index
             profile = self.profiles.setdefault(
                 idx, CornerProfile(index=idx,
@@ -542,8 +543,52 @@ class LiveCoach:
             contra_alvo = ca.CornerComparison(corner=cmp_.corner, lap=cmp_.lap,
                                               ref=alvo_metrics,
                                               track_length=self.track_length)
-            cause, value = dominant_cause(contra_alvo)
-            profile.observe(agora - alvo_s, cause, value)
+            causas = cd.diagnose(contra_alvo)
+            if causas:
+                profile.observe(agora - alvo_s, causas[0].key, causas[0].value,
+                                causas[0].target)
+            else:
+                profile.observe(agora - alvo_s, CAUSE_NONE, 0.0)
+
+    def against_targets(self, comparisons: List["ca.CornerComparison"],
+                        cuts: List[float] = None) -> List["ca.CornerComparison"]:
+        """
+        As curvas da volta contra o ALVO de cada uma: a melhor passagem
+        conhecida, do piloto ou da referência.
+
+        É o que o balanço de fim de volta usa. Comparar só com a volta de
+        referência deixava a melhor volta sem nada a dizer, justamente quando o
+        piloto quer saber onde ainda dá para tirar. Curva com corte de pista
+        (`cuts`) fica de fora: o tempo dela não significa nada.
+
+        Precisa ser pedido ANTES de `on_lap_completed`: depois dele, a volta que
+        fechou já faz parte do alvo.
+        """
+        out = []
+        for cmp_ in (comparisons or []):
+            if cuts and self._was_cut(cmp_.corner, cuts):
+                continue
+            perfil = self.profiles.get(cmp_.corner.index)
+            alvo = perfil.target_metrics if perfil is not None else None
+            alvo_s = alvo.section_time if alvo is not None else None
+            ref_s = cmp_.ref.section_time if cmp_.ref is not None else None
+            if ref_s is not None and (alvo_s is None or ref_s < alvo_s):
+                alvo, alvo_s = cmp_.ref, ref_s
+            if alvo_s is None or cmp_.lap.section_time is None:
+                continue
+            out.append(ca.CornerComparison(corner=cmp_.corner, lap=cmp_.lap,
+                                           ref=alvo,
+                                           track_length=self.track_length))
+        return out
+
+    def _was_cut(self, corner: "ca.Corner", cuts: List[float]) -> bool:
+        i = self.corners.index(corner) if corner in self.corners else None
+        length = self.track_length
+        inicio = (corner.start_m(length) if i is None
+                  else ca.section_start_m(self.corners, i, length))
+        fim = corner.end_m(length) + CUT_MARGIN_M
+        return any(inicio <= m <= fim or inicio <= m - length <= fim
+                   for m in cuts)
 
     def time_on_the_table(self) -> float:
         """
@@ -620,19 +665,21 @@ class LiveCoach:
         if getattr(state, "in_pit", False) or getattr(state, "in_pit_lane", False):
             self._lap.touched_pits = True
 
+        # Medir não depende de poder falar: logo depois da curva o carro pode já
+        # estar freando para a próxima.
+        if profile.verdicts:
+            self._measure_exits(distance, profile, now)
         if not self._can_speak(state, now, profile):
             return []
 
-        out: List[Advice] = []
         # A saída vem primeiro: se as duas janelas caírem no mesmo quadro, o
         # que acabou de acontecer é mais urgente que o que ainda vai acontecer.
-        adv = self._exit_verdict(distance, profile)
+        adv = (self._pick_verdict(state, now)
+               or self._approach_cue(state, distance, profile))
         if adv is None:
-            adv = self._approach_cue(state, distance, profile)
-        if adv is not None:
-            self._last_spoke_at = now
-            out.append(adv)
-        return out
+            return []
+        self._last_spoke_at = now
+        return [adv]
 
     def _can_speak(self, state, now: float, profile: ModeProfile) -> bool:
         """
@@ -646,16 +693,40 @@ class LiveCoach:
             return False
         if getattr(state, "in_pit", False) or getattr(state, "in_pit_lane", False):
             return False
-        if (now - self._last_spoke_at) < MIN_GAP_S:
+        if (now - self._last_spoke_at) < MIN_GAP_S or now < self._quiet_until:
             return False
         if profile.flying_lap_only and not self._is_flying_lap(state):
             return False
-        # Carro sob carga: freando ou virando de verdade
-        if float(getattr(state, "brake", 0.0) or 0.0) > 0.15:
-            return False
-        if abs(float(getattr(state, "g_lat", 0.0) or 0.0)) > 1.2:
-            return False
-        return True
+        return not self.is_loaded(state)
+
+    @staticmethod
+    def is_loaded(state) -> bool:
+        """Carro sob carga: freando ou virando de verdade."""
+        return (float(getattr(state, "brake", 0.0) or 0.0) > 0.15
+                or abs(float(getattr(state, "g_lat", 0.0) or 0.0)) > 1.2)
+
+    def hold_until(self, when: float) -> None:
+        """A voz está ocupada até `when`: o coach espera em vez de entrar na fila."""
+        self._quiet_until = max(self._quiet_until, when)
+
+    def room_s(self, state) -> float:
+        """
+        Quantos segundos de reta livre há pela frente, até o piloto agir de novo.
+
+        Zero dentro de uma curva, da freada até a saída. Sem mapa de curvas não
+        há como saber, e aí nada segura a fala.
+        """
+        if not self.corners or self.track_length <= 0:
+            return float("inf")
+        distance = float(getattr(state, "distance_traveled", 0.0) or 0.0)
+        falta = self.track_length
+        for corner in self.corners:
+            acao = (self._action_point_m(corner) - distance) % self.track_length
+            fim = (corner.end_m(self.track_length) - distance) % self.track_length
+            if fim < acao:
+                return 0.0
+            falta = min(falta, acao)
+        return falta / _speed_ms(state)
 
     @staticmethod
     def _is_flying_lap(state) -> bool:
@@ -671,11 +742,25 @@ class LiveCoach:
 
     # -- veredito na saída da curva -----------------------------------------
 
-    def _exit_verdict(self, distance: float,
-                      profile: ModeProfile) -> Optional[Advice]:
-        if not self.has_reference():
-            return None
+    def _action_point_m(self, corner: "ca.Corner") -> float:
+        """
+        Onde o piloto começa a agir para esta curva.
 
+        É a freada da MELHOR passagem conhecida; sem ela, a da volta de
+        referência; sem nenhuma das duas, a entrada da curva serve.
+        """
+        perfil = self.profiles.get(corner.index)
+        for fonte in (perfil.target_metrics if perfil else None,
+                      self.ref_metrics.get(corner.index)):
+            if fonte is not None and fonte.braking_point_m is not None:
+                return fonte.braking_point_m
+        return corner.start_m(self.track_length)
+
+    def _measure_exits(self, distance: float, profile: ModeProfile,
+                       now: float) -> None:
+        """Mede a curva que acabou de ficar para trás e guarda o veredito dela."""
+        if not self.has_reference():
+            return
         for i, corner in enumerate(self.corners):
             fim = corner.end_m(self.track_length)
             passou = ca.signed_dist_to(fim, distance, self.track_length)
@@ -685,9 +770,8 @@ class LiveCoach:
             # Quem já cruzou a linha está ouvindo sobre a volta ANTERIOR
             cruzou = distance < fim
             volta = self._prev_lap if cruzou else self._lap
-            if (corner.index in volta.fed_back or volta.touched_pits
-                    or not volta.telemetry
-                    or volta.feedbacks >= profile.max_feedback_per_lap):
+            if (corner.index in volta.measured or volta.touched_pits
+                    or not volta.telemetry):
                 continue
 
             perfil = self.profiles.get(corner.index)
@@ -697,60 +781,71 @@ class LiveCoach:
             alvo = (perfil.target_metrics
                     if perfil is not None and perfil.target_metrics is not None
                     else self.ref_metrics.get(corner.index))
-            volta.fed_back.add(corner.index)
+            volta.measured.add(corner.index)
             if alvo is None or alvo.section_time is None:
                 continue
-            ref = alvo
 
             de, ate = ca.search_bounds(self.corners, i, self.track_length)
             agora = ca.analyze_corner(
                 volta.telemetry, corner, self.track_length,
                 search_from_m=de, search_to_m=ate,
-                previous=None if cruzou else self._prev_lap.telemetry)
+                previous=None if cruzou else self._prev_lap.telemetry,
+                section_from_m=ca.section_start_m(self.corners, i,
+                                                  self.track_length))
             if agora.section_time is None:
                 continue
 
-            delta = agora.section_time - ref.section_time
-            nome = ca.corner_label(corner)
-            proprio = ca.corner_detail_name(corner)
-
-            if delta > MAX_MEANINGFUL_LOSS_S:
-                # Rodada, escapada ou tráfego: o piloto já sabe. Não é técnica.
+            delta = agora.section_time - alvo.section_time
+            if abs(delta) > MAX_MEANINGFUL_LOSS_S:
+                # Rodada, escapada ou tráfego — nesta volta ou na que serve de
+                # alvo. O piloto já sabe, e não é técnica.
                 continue
+            # Ganho vale quando é MELHORA: repetir "ganhou" numa curva que
+            # sempre foi boa vira ruído em duas voltas.
+            melhorou = (profile.praise and delta <= -EXIT_GAIN_S
+                        and perfil is not None and perfil.avg_loss_s > 0.0)
+            if delta >= EXIT_LOSS_S or melhorou:
+                self._verdicts.append(
+                    (now, self._verdict_versions(corner, agora, alvo, delta)))
 
-            if delta >= EXIT_LOSS_S:
-                cmp_ = ca.CornerComparison(corner=corner, lap=agora, ref=ref,
-                                           track_length=self.track_length)
-                causa, _ = dominant_cause(cmp_)
-                sufixo = _CAUSE_EXIT.get(causa, "")
-                texto = (f"Perdeu {_decimos(delta)} "
-                         f"{ca.corner_article(nome)} {nome}")
-                if sufixo:
-                    texto += f", {sufixo}"
-                volta.feedbacks += 1
-                return Advice(
-                    key=f"coach_exit:{corner.index}",
-                    severity=ATTENTION if delta >= 0.20 else INFO,
-                    text=texto,
-                    detail=(f"{delta:+.3f}s na curva"
-                            + (f" ({proprio})" if proprio else "")),
-                    corner=corner.index, kind="live", time_at_stake=delta,
-                    ttl_s=EXIT_TTL_S)
+    def _verdict_versions(self, corner: "ca.Corner", agora: "ca.CornerMetrics",
+                          alvo: "ca.CornerMetrics", delta: float) -> List[Advice]:
+        """O veredito com a causa e, se houver, sem ela — para quando não couber."""
+        nome = ca.corner_label(corner)
+        proprio = ca.corner_detail_name(corner)
+        perdeu = delta > 0
+        curto = (f"{'Perdeu' if perdeu else 'Ganhou'} {_decimos(delta)} "
+                 f"{ca.corner_article(nome)} {nome}")
+        causas = cd.diagnose(ca.CornerComparison(
+            corner=corner, lap=agora, ref=alvo,
+            track_length=self.track_length)) if perdeu else []
+        textos = ([f"{curto}, {causas[0].what}"] if causas else []) + [curto]
+        detalhe = " | ".join(
+            [f"{delta:+.3f}s na curva" + (f" ({proprio})" if proprio else "")]
+            + [c.detail for c in causas])
+        return [Advice(key=f"{'coach_exit' if perdeu else 'coach_ok'}:{corner.index}",
+                       severity=ATTENTION if delta >= 0.20 else INFO, text=texto,
+                       detail=detalhe, corner=corner.index, kind="live",
+                       time_at_stake=abs(delta), ttl_s=EXIT_TTL_S)
+                for texto in textos]
 
-            if profile.praise and delta <= -EXIT_GAIN_S:
-                # Elogio vale quando é MELHORA: repetir "boa" numa curva que
-                # sempre foi boa vira ruído em duas voltas.
-                if perfil is None or perfil.avg_loss_s <= 0.0:
-                    continue
-                volta.feedbacks += 1
-                return Advice(
-                    key=f"coach_ok:{corner.index}", severity=INFO,
-                    text=(f"Isso! {_decimos(delta)} a mais "
-                          f"{ca.corner_article(nome)} {nome}"),
-                    detail=(f"{delta:+.3f}s na curva"
-                            + (f" ({proprio})" if proprio else "")),
-                    corner=corner.index, kind="live", time_at_stake=abs(delta),
-                    ttl_s=EXIT_TTL_S)
+    def _pick_verdict(self, state, now: float) -> Optional[Advice]:
+        """
+        O veredito a dizer agora: o que mais custou, se couber na reta.
+
+        A frase tem que acabar antes de o piloto precisar agir de novo. O que
+        não couber espera a próxima brecha; passou muito tempo, o balanço de fim
+        de volta conta.
+        """
+        self._verdicts = [v for v in self._verdicts if now - v[0] <= VERDICT_KEEP_S]
+        espaco = self.room_s(state) - EXIT_ROOM_S
+        for item in sorted(self._verdicts,
+                           key=lambda v: (v[1][0].key.startswith("coach_ok"),
+                                          -v[1][0].time_at_stake)):
+            cabe = next((a for a in item[1] if speech_s(a.text) <= espaco), None)
+            if cabe is not None:
+                self._verdicts.remove(item)
+                return cabe
         return None
 
     # -- dica na aproximação -------------------------------------------------
@@ -763,7 +858,7 @@ class LiveCoach:
             return None
         alvos = alvos[:profile.max_cues_per_lap]
 
-        velocidade_ms = max(20.0, float(getattr(state, "speed_kmh", 0.0) or 0.0) / 3.6)
+        velocidade_ms = _speed_ms(state)
         # Antecedência mínima em metros: 45 m a 60 km/h é sobra, mas a 290 km/h
         # são meio segundo. O piso é sempre o maior dos dois.
         minima = max(APPROACH_MIN_M, velocidade_ms * APPROACH_LEAD_S)
@@ -773,17 +868,7 @@ class LiveCoach:
             if corner is None:
                 continue
 
-            # O ponto de referência é a freada da MELHOR passagem conhecida
-            # nesta curva; sem ela, a da volta de referência; sem nenhuma das
-            # duas, a entrada da curva serve — a dica só precisa chegar antes
-            # de o piloto agir.
-            ponto = None
-            for fonte in (perfil.target_metrics, self.ref_metrics.get(perfil.index)):
-                if fonte is not None and fonte.braking_point_m is not None:
-                    ponto = fonte.braking_point_m
-                    break
-            if ponto is None:
-                ponto = corner.start_m(self.track_length)
+            ponto = self._action_point_m(corner)
             falta = ca.signed_dist_to(distance, ponto, self.track_length)
             if falta < minima:
                 continue
@@ -801,7 +886,7 @@ class LiveCoach:
             nome = ca.corner_label(corner)
             texto = _cue_text(nome, perfil)
             segundos = falta / velocidade_ms
-            if segundos < _speech_s(texto):
+            if segundos < speech_s(texto):
                 # A brecha apareceu tarde: a versão curta ainda termina antes
                 # da freada, a completa seria ouvida em cima dela.
                 texto = _cue_text(nome, perfil, curta=True)
@@ -810,7 +895,7 @@ class LiveCoach:
             # todo esse trecho, a dica simplesmente não sai nesta volta —
             # melhor calar do que falar em cima da freada.
             antecedencia = max(APPROACH_PREFERRED_LEAD_S,
-                               _speech_s(texto) + APPROACH_LEAD_S)
+                               speech_s(texto) + APPROACH_LEAD_S)
             if (segundos > antecedencia
                     or falta > max(APPROACH_MAX_M, velocidade_ms * antecedencia)):
                 continue
@@ -833,49 +918,18 @@ class LiveCoach:
         return None
 
 
-#: Complemento do veredito de saída, por causa. Curto: o carro está acelerando.
-_CAUSE_EXIT = {
-    CAUSE_BRAKE_EARLY: "freou cedo",
-    CAUSE_BRAKE_LATE: "freou tarde demais",
-    CAUSE_VMIN: "entrou devagar",
-    CAUSE_THROTTLE: "demorou pra abrir o gás",
-}
-
-
 def _cue_text(nome: str, perfil: CornerProfile, curta: bool = False) -> str:
     """
-    A frase da aproximação. Uma ordem só, com o número junto quando ele ajuda.
+    A frase da aproximação: a curva e UMA ordem, com o número quando ele ajuda.
 
-    Sem número o piloto não sabe quanto mexer; com número demais ele para de
-    ouvir. Metros na freada (dá para enxergar na pista) e "mais velocidade" no
-    ápice (onde metro nenhum ajudaria). Quando o piloto insiste no mesmo erro
-    por várias voltas, a fala fica mais específica para ajudá-lo a corrigir —
-    a não ser que `curta` peça só a ordem, por falta de tempo até a freada.
+    Quando o piloto insiste no mesmo erro, a frase diz também quanto ele está
+    custando — a não ser que `curta` peça só a ordem, por falta de tempo até a
+    freada.
     """
-    metros = int(round(perfil.cause_value))
-    insistencia = 0 if curta else perfil.streak
-    if perfil.cause == CAUSE_BRAKE_EARLY:
-        if insistencia >= 3:
-            return f"{nome} insistindo: atrasa a freada uns {metros} metros, estica a reta e faz trail braking"
-        if insistencia == 2:
-            return f"{nome} de novo: atrasa a freada uns {metros} metros, confia no freio"
-        return f"{nome} chegando: atrasa a freada uns {metros} metros"
-    if perfil.cause == CAUSE_BRAKE_LATE:
-        if insistencia >= 3:
-            return f"{nome} insistindo: antecipa a freada uns {metros} metros, prioriza a linha interna"
-        if insistencia == 2:
-            return f"{nome} de novo: antecipa a freada uns {metros} metros pra não espalhar"
-        return f"{nome} chegando: antecipa a freada uns {metros} metros"
-    if perfil.cause == CAUSE_VMIN:
-        if insistencia >= 3:
-            return f"{nome} insistindo: mais velocidade no ápice, solta o freio e deixa rolar no miolo"
-        if insistencia == 2:
-            return f"{nome} de novo: mais velocidade no ápice, solta o freio mais cedo"
-        return f"{nome} chegando: mais velocidade no ápice"
-    if perfil.cause == CAUSE_THROTTLE:
-        if insistencia >= 3:
-            return f"{nome} insistindo: abre o gás mais cedo na saída pra embalar a reta"
-        if insistencia == 2:
-            return f"{nome} de novo: abre o gás mais cedo, desenrola o volante no ápice"
-        return f"{nome} chegando: abre o gás mais cedo na saída"
-    return f"{nome} chegando: foco aqui, {_decimos(perfil.avg_loss_s)} em jogo"
+    ordem = cd.what_to_do(perfil.cause, perfil.cause_value, perfil.cause_target)
+    custo = _decimos(perfil.avg_loss_s)
+    if not ordem:
+        return f"{nome} chegando: foco aqui, {custo} em jogo"
+    if perfil.streak >= 2 and not curta:
+        return f"{nome} de novo: {ordem}, vale {custo}"
+    return f"{nome} chegando: {ordem}"

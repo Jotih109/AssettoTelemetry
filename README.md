@@ -182,13 +182,17 @@ Três decisões explicam quase todo o resto do desenho:
 
 O engenheiro de pista dizia onde o tempo foi embora — mas só no fim da volta, quando o piloto já tinha errado a mesma curva de novo. O **coach de curva** ([core/live_coach.py](core/live_coach.py)) fecha esse laço: ele fala **antes** e **logo depois** de cada curva, enquanto ainda dá para fazer algo a respeito.
 
-**Dois momentos, e só dois:**
+**Três momentos, e só três:**
 
 | Quando | O que sai | Por quê ali |
 |---|---|---|
-| **3 s ou mais antes da freada**, na reta | *"Ferradura chegando: atrasa a freada uns 10 metros"* | Chega com tempo de ser ouvida e executada |
-| **~25 m depois da saída** da curva | *"Perdeu 2 décimos ali, entrou devagar"* | A sensação ainda está fresca no volante |
-| **No fim da volta** | *"Tem 4 décimos na mesa: 3 na Ferradura, 1 no Pinheirinho"* | É o que o piloto leva para a volta seguinte |
+| **3 s ou mais antes da freada**, na reta | *"Curva 5 chegando: atrasa a freada uns 12 metros"* | Chega com tempo de ser ouvida e executada |
+| **~25 m depois da saída** da curva | *"Perdeu 2 décimos na Curva 5, freou 12 metros antes"* | A sensação ainda está fresca no volante |
+| **No fim da volta** | *"1:32.4, 3 décimos atrás. Perdeu 2 décimos na Curva 5, freou 12 metros antes. E 1 décimo na Curva 8, abriu o gás cedo e teve que tirar o pé"* | É o que o piloto leva para a volta seguinte |
+
+**Toda frase diz a curva e quanto custou, e o porquê sempre que a telemetria mostra um.** Quando nenhuma causa se destaca, ele diz só a perda, em vez de chutar. O porquê sai de um lugar só ([core/corner_diagnosis.py](core/corner_diagnosis.py)), para a voz na pista e o balanço da volta nunca se contradizerem. São comparações com a melhor passagem conhecida *naquela* curva: freou antes ou depois, freou mais fraco, soltou o freio de uma vez, rolou sem pedal nenhum, passou devagar no ápice, abriu o gás e teve que tirar o pé, demorou para o pé no fundo, marcha errada, saiu devagar, passou fora da linha. Vício geral ("você solta o freio rápido demais") não é falado: não diz onde, nem quanto custou. E o tempo da curva conta desde a reta em que se freia para ela, porque é ali que se perde a maior parte.
+
+**O fim da volta espera uma reta.** A linha de chegada costuma ficar a poucos segundos da primeira freada; o resumo sai na versão que couber, ou na próxima reta. Na melhor volta ele não some: *"1:31.9, melhorou 4 décimos. Ainda tem 2 décimos na Curva 4…"*.
 
 **O gatilho é por TEMPO até a freada, não por distância.** Saindo de uma curva lenta, 250 metros de sobra são sete segundos — o piloto ouve "Ferradura chegando", passa por outra curva e chega na Ferradura sem lembrar do recado. Medindo em segundos, a dica cai sempre no mesmo lugar da cabeça dele, seja numa reta longa ou saindo de segunda marcha. Três segundos é o piso: frase comprida sai mais cedo, para terminar antes da freada, e se já não dá tempo o coach fala a versão curta. A Curva 1 recebe a dica ainda na reta dos boxes, antes da linha.
 
@@ -208,26 +212,28 @@ Sem isso, o coach chegava na primeira volta do Treino 2 sem saber nada — depoi
 **O valor está no que ele NÃO fala:**
 
 - **Cala a boca com o carro carregado.** Nada de voz entre a freada e a saída da curva — nessa janela o piloto está ocupado, e frase no ouvido atrapalha em vez de ajudar. Também cala no box, no pit lane, em replay e com o jogo pausado.
-- **Uma dica por curva por volta**, no máximo duas curvas por volta, com intervalo mínimo entre recados.
+- **Uma dica por curva por volta**, no máximo três curvas por volta, com intervalo mínimo entre recados. O veredito na saída não tem limite: no treino, toda curva em que se perdeu tempo recebe o seu. Em curvas coladas ele espera a primeira reta em que couber.
 - **Não opina com uma volta só.** Sem histórico, precisa de duas: a primeira só serve para virar o alvo. Com histórico em disco, uma volta de hoje já basta — o alvo não é chute, é uma passagem que você realmente fez.
-- **Dois segundos perdidos numa curva não rendem conselho de técnica.** Isso foi rodada, escapada ou tráfego — o piloto já sabe o que houve.
+- **Mais de um segundo perdido numa curva não rende conselho de técnica.** Isso foi rodada, escapada ou tráfego — o piloto já sabe o que houve.
 - **Ignora volta de saída e de retorno aos boxes.** Uma volta de retorno é 20 segundos mais lenta: aprendendo com ela, o coach concluía que o piloto perdia dois segundos em *cada* curva da pista, e passava a repetir isso em todas as retas da volta seguinte.
-- **Fala diferente em cada sessão:** em **treino** conversa (2 dicas + 2 vereditos por volta e elogio quando a curva melhora); na **classificação** só na volta lançada, e sem veredito (o piloto não pode gastar atenção com o que já passou); na **corrida** quase cala a boca — uma dica por volta e só se a perda passar de 0,20 s, porque quem está brigando por posição não quer aula de ponto de freada.
+- **De uma volta com corte de pista, ignora só as curvas do corte.** Três rodas na grama na Curva 5 não dizem nada contra a Curva 9.
+- **Fala diferente em cada sessão:** em **treino** e **hotlap** é curva por curva; na **classificação** só na volta lançada, e sem veredito (o piloto não pode gastar atenção com o que já passou); na **corrida** quase cala a boca — uma dica por volta e só se a perda passar de 0,20 s, porque quem está brigando por posição não quer aula de ponto de freada.
 
-**Exemplo real, saído do simulador de fim de semana** (treino livre, piloto que freia cedo na Ferradura):
+**Exemplo, saído do simulador** (tudo o que se ouve em duas voltas de treino):
 
 ```
+--- volta 3 ---
+   Perdeu 1 décimo na Curva 2
+   Perdeu 3 décimos na Curva 7, passou 9 por hora mais devagar no ápice
+   Perdeu 1 décimo na Curva 8
+--- linha ---
+   1:23.6. Perdeu 5 décimos na Curva 4, passou 9 por hora mais devagar no ápice
 --- volta 4 ---
-   [ENG    info] Delta mais 0.10, um pouco atrás da referência
-   [COACH   57%] Ferradura chegando: mais velocidade no ápice     <- 2,9 s antes da freada
-   [ENG atencao] Perdeu 0.23 no setor 2
-   [COACH   68%] Perdeu 1 décimo na Ferradura, entrou devagar     <- na saída da curva
-   [ENG atencao] Melhor volta ameaçada, faltam 286 metros
-   >>> fechou 1:23.367 | Tem 2 décimos na mesa: 1 décimo na Ferradura
-
---- volta 6 ---
-   [COACH   57%] Ferradura chegando: mais velocidade no ápice
-   >>> fechou 1:23.100        <- corrigiu: o veredito de saída parou de sair
+   Ganhou 2 décimos na Curva 2
+   Curva 4 chegando: mais velocidade no ápice, tenta 115
+   Curva 7 chegando: mais velocidade no ápice, tenta 115
+--- linha ---
+   1:22.4, melhorou 1,2 segundos. Ainda tem 1 décimo na Curva 5, freou 22 metros antes
 ```
 
 ---
@@ -253,8 +259,8 @@ No catálogo, cada sessão fica **agrupada e identificável**: a tela de anális
 - **Foco em pilotagem, não em setup:** o engenheiro fala de tempo, setor, pedal, volante, marcha e traçado — coisas que você muda na volta seguinte, sem sair da pista. Câmber, pressão e ganho de force feedback ficam de fora de propósito (há teste cobrando esse silêncio).
 - **100% local:** regras sobre a telemetria, sem serviço externo e sem modelo de linguagem — custo zero, resposta instantânea e número sempre exato (nunca inventado).
 - **Seletor de modo**, no próprio painel:
-  - **Fim de volta** — o balanço da volta que acabou (padrão).
-  - **Ao vivo** — avisos com o carro na pista: delta contra a referência, setor que fechou, melhor volta em jogo na reta final, roda travando, TC cortando, pneu superaquecido, bandeira, penalidade, combustível, limitador esquecido ligado, dano, última volta, asfalto esfriando, vento.
+  - **Curva a curva** (padrão) — o [coach de curva](#-coach-de-curva--evoluir-dirigindo-sem-parar-para-olhar-dados) na pista, o resumo no fim da volta e os avisos que não podem esperar: bandeira, penalidade, pneu superaquecido, combustível, dano, limitador esquecido ligado, última volta.
+  - **Fim de volta** — só o resumo da volta que acabou.
   - **Sob demanda** — nada aparece sem você clicar em **ANALISAR**.
 - **Texto e voz:** painel com histórico colorido por severidade (crítico / atenção / info) e fala pelo SAPI do Windows. O botão **VOZ** desliga a fala sem apagar o texto.
 - **Escolha automática da melhor voz:** prioriza as vozes **OneCore** do Windows 10/11 (`Microsoft Daniel` / `Microsoft Maria`), muito mais naturais que as `... Desktop` do SAPI clássico — que são as únicas que o Windows enumera por padrão. A ordem de peso é: idioma (português na frente de tudo — voz inglesa lendo português fica incompreensível) → geração (OneCore ganha da Desktop, que é de 2010) → **gênero** (masculina, por padrão) → nome. Os pesos ficam em `voice_score`, em [core/voice.py](core/voice.py).
@@ -264,7 +270,7 @@ No catálogo, cada sessão fica **agrupada e identificável**: a tela de anális
   - **VOZ** — sliders de ritmo, tom e volume, o seletor das vozes instaladas e os recados **de verdade** do engenheiro para ouvir. Cada frase aparece com o tempo que levou, e as longas vêm marcadas: metade da sensação de "voz travada" não é ritmo, é frase comprida. **Comparar ritmos** fala a mesma frase em `0 / +2 / +4`, e **Comparar tons** em `0 / -2 / -4`, em sequência.
 
     O comparador de tons existe por um motivo específico: deslocar o tom não muda como a voz é sintetizada, o Windows **reamostra a fala já pronta**. Quanto maior o deslocamento, mais artefato — e o ouvido registra isso como "metálico" ou "eletrônico" sem saber de onde vem. A partir de `±3` a janela avisa. Para um timbre mais grave, prefira uma voz naturalmente grave a puxar esta para baixo; e a janela diz qual motor está falando, porque o SAPI tem um teto de naturalidade que nenhum slider ultrapassa (acima dele, só a voz neural).
-  - **MESA DE SOM** — um fader por assunto: dica antes da curva, veredito na saída, curvas no fim da volta, pedal/volante/marcha, ABS e tração, tempo e setor, carro e consumo, pista e clima, bandeiras. Cada canal tem **ouvir** (fala um exemplo no volume dele) e **mudo**. Presets prontos: *só o coach de curva* e *modo corrida*.
+  - **MESA DE SOM** — um fader por assunto: dica antes da curva, veredito na saída, resumo da volta, pedal/volante/marcha, ABS e tração, tempo e setor, carro e consumo, pista e clima, bandeiras. Cada canal tem **ouvir** (fala um exemplo no volume dele) e **mudo**. Presets prontos: *de fábrica*, *só o coach de curva* e *modo corrida*. **De fábrica falam as curvas, o carro e as bandeiras**; pedal/volante, ABS e tração, setor e delta, e clima ficam só no painel até você subir o fader.
 
   **Salvar no config.json** grava voz + mesa. Timbre e o que interessa ouvir são gosto pessoal e mudam com o headset e com o tipo de sessão: nenhum padrão no código acerta para todo mundo.
 - **A mesa mexe só na VOZ.** Canal no zero cala a fala daquele assunto; o painel de texto continua mostrando tudo, sempre. Silenciar é escolher não ser interrompido, não escolher ficar sem o dado. Um canal mudo também não ocupa a vez de falar: com as bandeiras no zero, o recado seguinte da fila sai. O volume do canal MULTIPLICA o volume geral, então baixar o volume da sessão baixa tudo junto — e um canal audível nunca emudece por arredondamento, porque zero tem um significado só: "não fale".
@@ -343,6 +349,7 @@ Quem desenha é o próprio jogo, então ele aparece em **tela cheia e em VR**, e
 - **O dashboard precisa estar aberto no mesmo PC:** é ele que faz a conta. Fechado, o app mostra "esperando o ApexView no PC".
 - **Tamanho:** botões **−** e **+** no canto do app, que só aparecem com o carro parado. Tamanho e transparência do fundo também estão nas configurações do app no Content Manager.
 - **No box, na pausa e no replay** as linhas ficam apagadas.
+- **Ainda sem referência?** No lugar do tempo ele diz o que falta: *próxima volta conta* (você saiu do box, ou abriu o ApexView no meio da volta) ou *feche esta volta*. Fechou uma volta em que saiu da pista? Ela serve de referência provisória, marcada *com corte*, até a primeira limpa.
 - **Atualizou o ApexView?** Gere o zip de novo e instale por cima; o tamanho escolhido fica.
 
 Por dentro: o app ([ingame/](ingame/)) só desenha. O dashboard entrega cada quadro pronto pela memória compartilhada ([core/apexview_link.py](core/apexview_link.py), que vai junto no zip), e só faz a conta enquanto o app está aberto na tela. O Python do jogo é o 3.3: nada de f-string nem de pacote de fora ali dentro.
@@ -680,9 +687,9 @@ O arquivo nasce sozinho com os padrões, na raiz do app. Dá para editar à mão
 | `voice_volume` | `100` | Volume da fala, 0 a 100. |
 | `voice_backend` | `"auto"` | `auto` (neural se houver, senão Windows), `kokoro` ou `sapi`. |
 | `voice_prefer_male` | `true` | Preferir voz masculina quando houver uma no idioma certo. |
-| `voice_mix` | `{}` | Mesa de som: volume de cada assunto, `0` (mudo) a `100`. Só o que difere de 100 é gravado; canal ausente vale cheio. Ajuste em `ajustar_voz.pyw`. |
+| `voice_mix` | `{}` | Mesa de som: volume de cada assunto, `0` (mudo) a `100`. Só o que difere do padrão de fábrica é gravado. Ajuste em `ajustar_voz.pyw`. |
 | `corner_label_style` | `"numero"` | Como as curvas são chamadas nos recados: `numero` (`"Curva 7"`) ou `nome` (`"Ferradura"`, quando a pista tem mapeamento manual). |
-| `engineer_mode` | `"lap"` | Modo do engenheiro: `lap` (fim de volta), `live` (ao vivo) ou `manual` (só no botão). |
+| `engineer_mode` | `"live"` | Modo do engenheiro: `live` (curva a curva, e o resumo no fim da volta), `lap` (só o resumo) ou `manual` (só no botão). |
 | `auto_export_on_best_lap` | `true` | Salva um PNG da tela a cada novo Personal Best. |
 | `shared_laps_dir` | `""` | Pasta compartilhada de onde vêm as voltas dos amigos. Vazia = desligada. |
 | `driver_name` | `""` | Seu nome nas voltas `.apex` que você exporta ou publica. Vazio = sem nome, e sem publicar. |
@@ -713,6 +720,7 @@ AssettoCorsa-Telemetry/
 │   ├── corner_analysis.py  # Análise Curva a Curva: mapas, detecção por G e métricas
 │   ├── race_engineer.py    # Engenheiro de pista: regras de diagnóstico e conselho
 │   ├── live_coach.py       # Coach de curva: dica antes da freada, veredito na saída
+│   ├── corner_diagnosis.py # Por que o tempo foi embora na curva, e o que fazer
 │   ├── corner_bests.py     # A melhor passagem de cada curva, guardada entre sessões
 │   ├── driving_analysis.py # Medidas de pilotagem: pedais, volante, marcha, traçado
 │   ├── sector_analysis.py  # Setores e mini-setores: limites, tempos e cores
@@ -764,11 +772,13 @@ AssettoCorsa-Telemetry/
 │   ├── test_config.py                 # Preferências: valores inválidos e cópias
 │   ├── test_corner_analysis.py        # Análise curva a curva
 │   ├── test_corner_bests.py           # Aprendizado do coach entre sessões
+│   ├── test_corner_diagnosis.py       # A causa da perda em cada curva
 │   ├── test_driving_analysis.py       # Medidas de pilotagem
 │   ├── test_engine_rate.py            # Ritmo de 60 Hz e encerramento da engine
 │   ├── test_game_app.py               # App do jogo: o zip, o Python 3.3 e o desenho
 │   ├── test_lap_library.py            # Catálogo: índice, compressão, retenção
 │   ├── test_lap_organization.py       # Árvore de voltas (dia, pista, carro, sessão)
+│   ├── test_lap_reference.py          # Volta completa vale como referência, ponta a ponta
 │   ├── test_lap_report.py             # Testes do motor de diagnóstico causal e relatórios
 │   ├── test_live_coach.py             # Disciplina do coach: quando fala e quando cala
 │   ├── test_logging_setup.py          # Log em arquivo e crash guard, inclusive no pythonw
@@ -869,7 +879,7 @@ roadmap no fim deste arquivo.
 | **Divisórias dos gráficos** | Arraste para dar mais altura a um deles; a proporção se mantém ao redimensionar a janela. |
 | **VOZ** (painel do engenheiro) | Desliga a fala **sem** apagar o texto do painel. |
 | **ANALISAR** | Roda o balanço da volta exibida na hora, em qualquer modo. |
-| **Modo** (painel do engenheiro) | Fim de volta / Ao vivo / Sob demanda. |
+| **Modo** (painel do engenheiro) | Fim de volta / Curva a curva / Sob demanda. |
 
 ### 🗺️ Tela de Análise Pós-Sessão (`mapa.pyw`)
 
@@ -927,6 +937,8 @@ python tests/test_studio.py               # regressões do estúdio e das telas 
 python tests/test_ui_performance.py       # o caminho de 60 Hz não refaz trabalho à toa
 python tests/test_live_coach.py           # disciplina do coach: quando fala e quando cala
 python tests/test_corner_bests.py         # aprendizado do coach entre sessões
+python tests/test_corner_diagnosis.py     # a causa da perda em cada curva
+python tests/test_lap_reference.py        # volta completa vale como referência, ponta a ponta
 python tests/test_lap_library.py          # catálogo: índice, compressão, retenção
 python tests/test_lap_report.py           # motor de diagnóstico causal e relatórios
 python tests/test_motec_exporter.py       # exportação MoTeC binária (.ld) e marcas (.ldx)
@@ -981,13 +993,14 @@ O piloto sintético é parametrizável ([tests/weekend_sim.py](tests/weekend_sim
 |---|---|
 | **Dois cliques e nada abre** | Costuma faltar um pacote: rode `pip install -r requirements.txt`. O app mostra uma caixa com o erro, e o log tem o resto. |
 | **Fica em `AGUARDANDO O ASSETTO CORSA`** | O app só conecta com o carro EM PISTA — no menu do jogo a memória compartilhada não está publicando. Entre numa sessão. |
-| **O delta fica em zero** | Não há referência utilizável ainda. O delta precisa de uma volta **inteira** (linha a linha) e **limpa**: volta de saída de box, volta cortando a pista e volta iniciada com o app já aberto no meio não servem. Feche uma volta boa e ele aparece. |
+| **O delta fica em zero** | Não há referência utilizável ainda. O delta precisa de uma volta **inteira** (linha a linha) e **limpa**: volta de saída de box e volta em que o app foi aberto no meio não servem, e a que cortou a pista só vale provisoriamente. Feche uma volta boa e ele aparece. |
+| **Uma volta apareceu na tabela mas não virou referência** | Passe o mouse no número dela: a dica diz o motivo. O mesmo motivo está no log, na linha `não serve de referência`. |
 | **A referência "Nenhuma" está selecionada** | Ela desativa o delta de propósito. Troque para "Automática". |
 | **Não tem voz** | Falta o `pywin32` (`pip install pywin32`). O painel de texto funciona sem ele. Confira também o botão **VOZ**. |
 | **A voz soa robótica** | O app prefere as vozes **OneCore** do Windows 10/11, bem mais naturais, mas o Windows só as enumera se estiverem instaladas em *Configurações → Hora e Idioma → Voz*. Instale a voz de português e reabra o app. |
 | **O painel de curvas está vazio** | A pista não tem mapeamento e ainda não houve uma volta **inteira** para detectar as curvas por Força G. Depois da primeira volta completa ele aparece, e o mapa é gravado como `.auto.json`. |
 | **As curvas estão numeradas errado** | O mapa automático não conhece os nomes. Renomeie `track_maps/<pista>.auto.json` para `<pista>.json`, edite os limites e nomes (veja [track_maps/README.md](track_maps/README.md)) — o manual sempre vence. |
-| **O coach não fala nada** | Ele precisa: modo **Ao vivo** no painel, um mapa de curvas, e ter medido a curva o bastante para opinar (2 voltas sem histórico, 1 com). E ele cala de propósito no box, em replay, com o jogo pausado e entre a freada e a saída da curva. |
+| **O coach não fala nada** | Ele precisa: modo **Curva a curva** no painel, um mapa de curvas, e ter medido a curva o bastante para opinar (2 voltas sem histórico, 1 com). E ele cala de propósito no box, em replay, com o jogo pausado e entre a freada e a saída da curva. |
 | **O coach comenta a volta errada** | Volta de box e volta com corte de pista são ignoradas de propósito. Se ele estiver falando de uma curva que não existe mais, apague `corner_bests.json` — provavelmente o mapa mudou. |
 | **O overlay não aparece sobre o jogo** | A janela não aparece em tela cheia exclusiva: use o [app de dentro do jogo](#-overlay-sobre-o-jogo), ou ponha o jogo em janela sem borda. Travada, ela só aparece com o carro na pista (botão direito no **OVERLAY** para destravar). |
 | **O app ApexView não está na barra do jogo** | No Content Manager, *Settings → Assetto Corsa → Python Apps*: ligue *Enable Python apps* e marque ApexView. Mudou isso com o jogo aberto? Saia da pista e entre de novo. |

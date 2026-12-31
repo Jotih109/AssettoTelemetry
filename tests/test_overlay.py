@@ -273,6 +273,12 @@ class TestNoDashboard(unittest.TestCase):
         w.set_overlay_locked(True)
         self.quadros()
         self.assertIsNone(w.overlay.frame.delta)
+        # Sem referência, a telinha diz o que falta para haver uma
+        self.assertEqual(w.overlay.frame.reference,
+                         "próxima volta conta")
+        with mock.patch.object(w.ghost_selector, "selection",
+                               return_value=(mw.GhostSelectorCard.REF_NONE, "")):
+            self.quadros()
         self.assertEqual(w.overlay.frame.reference, "sem referência")
         ghost = {"metadata": {"lap_time_str": "1:40.000", "driver": "Ana",
                               "sector_times_ms": [0, 0, 0]}, "telemetry": volta()}
@@ -337,7 +343,8 @@ class TestNoDashboard(unittest.TestCase):
         with mock.patch.object(w, "reference_ghost", return_value={}):
             self.quadros(1)
         f = jogo.read()
-        self.assertEqual((f.delta, f.reference), (None, "sem referência"))
+        self.assertEqual((f.delta, f.reference),
+                         (None, "próxima volta conta"))
         self.quadros(1, is_connected=False)
         self.assertIsNone(jogo.read())
 

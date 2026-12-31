@@ -25,8 +25,9 @@ from ui.components import (
 )
 
 from core import corner_analysis as ca
-from core.race_engineer import RaceEngineer, ATTENTION, CRITICAL, INFO
-from core.live_coach import LiveCoach
+from core.race_engineer import (RaceEngineer, ATTENTION, CRITICAL, INFO,
+                                LAP_DEBRIEF, MIN_SPEAK_GAP_S)
+from core.live_coach import LiveCoach, MODE_RACE, mode_for_session, speech_s
 from core.corner_bests import map_signature
 from core.voice import (
     VoiceEngine, PRIORITY_CRITICAL, PRIORITY_LOW, PRIORITY_NORMAL,
@@ -162,6 +163,13 @@ class DashboardMainWindow(QMainWindow):
             prefer_male=bool(self.config.get("voice_prefer_male")))
         self._engineer_last_lap_count = 0
         self._engineer_clock = 0.0   # segundos desde o início da sessão
+        #: A referência que valia DURANTE a volta em andamento. Ao fechar, a
+        #: melhor volta vira referência na hora, e o balanço a compararia
+        #: consigo mesma: zero em todas as curvas.
+        self._lap_reference = {}
+        #: Resumo da volta esperando uma reta em que caiba:
+        #: (versões da frase, outros recados, até quando vale a pena)
+        self._pending_report = None
         # Último resumo da Volta Ideal Teórica. Ele é refeito quando uma volta
         # fecha — que é quando as melhores passagens podem ter mudado — e não a
         # cada quadro: a conta lê o corner_bests.json do disco e a análise do
@@ -1212,11 +1220,20 @@ class DashboardMainWindow(QMainWindow):
                        or cmap.detector_version < ca.DETECTOR_VERSION
                        or cmap.coverage < 0.95
                        or len(traces) > cmap.laps_used)
+            limpas = len(traces)
+            if cmap is None and not traces:
+                # Só houve volta com corte: ela serve para dar nome às curvas
+                # até a primeira limpa, que a substitui (`laps_used` = 0).
+                suja = self.session_manager.provisional_lap_ghost["telemetry"]
+                traces = [suja] if suja.get("times") else []
             if traces and se_paga:
                 fresh = ca.build_consensus_corner_map(track, traces, length)
+                if fresh and not limpas:
+                    fresh.laps_used = 0
                 if fresh and fresh.corners:
                     path = ca.save_corner_map(fresh, auto=True)
-                    voltas = (f"{fresh.laps_used} volta(s) limpa(s)")
+                    voltas = (f"{fresh.laps_used} volta(s) limpa(s)" if limpas
+                              else "uma volta com corte de pista")
                     if cmap is None:
                         motivo = f"detectadas automaticamente de {voltas}"
                     elif cmap.detector_version < ca.DETECTOR_VERSION:
@@ -1686,8 +1703,13 @@ class DashboardMainWindow(QMainWindow):
         ref_time = meta.get("lap_time_str") or ""
         tem_referencia = self._parse_time_ms(ref_time) > 0
         delta = state.delta_time if tem_referencia else None
-        reference = (f"{meta.get('driver') or 'Ref'} {ref_time}"
-                     if tem_referencia else "sem referência")
+        if tem_referencia:
+            reference = (f"{ref_time} com corte" if meta.get("provisional")
+                         else f"{meta.get('driver') or 'Ref'} {ref_time}")
+        elif self.ghost_selector.selection()[0] == GhostSelectorCard.REF_NONE:
+            reference = "sem referência"
+        else:
+            reference = self.session_manager.reference_hint()
         ahead_s = self.config.get("overlay_ahead_s")
         mine, theirs = self._overlay_trace.window(
             ghost.get("telemetry", {}), self.session_manager.current_lap_data,
@@ -1707,10 +1729,10 @@ class DashboardMainWindow(QMainWindow):
 
     def on_engineer_mode_changed(self, idx: int):
         nomes = {EngineerPanel.MODE_LAP: "no fim de cada volta",
-                 EngineerPanel.MODE_LIVE: "ao vivo, durante a volta",
+                 EngineerPanel.MODE_LIVE: "curva a curva, e o resumo no fim da volta",
                  EngineerPanel.MODE_MANUAL: "só quando você pedir"}
         print(f"[Engenheiro] Modo: {nomes.get(idx, '?')}")
-        self.config.set("engineer_mode", self._ENGINEER_MODE_KEYS.get(idx, "lap"))
+        self.config.set("engineer_mode", self._ENGINEER_MODE_KEYS.get(idx, "live"))
 
     def _restore_engineer_preferences(self):
         """Reaplica voz e modo do engenheiro salvos na sessão anterior."""
@@ -1723,14 +1745,13 @@ class DashboardMainWindow(QMainWindow):
 
         saved = self.config.engineer_mode()
         idx = next((i for i, key in self._ENGINEER_MODE_KEYS.items()
-                    if key == saved), EngineerPanel.MODE_LAP)
+                    if key == saved), EngineerPanel.MODE_LIVE)
         panel.combo_mode.blockSignals(True)
         panel.combo_mode.setCurrentIndex(idx)
         panel.combo_mode.blockSignals(False)
 
     def on_engineer_analyze_clicked(self):
-        """Botão ANALISAR: roda o balanço da volta exibida, em qualquer modo."""
-        self._engineer_lap_report(self._last_state, forced=True)
+        self._engineer_lap_report(self._last_state)
 
     def _engineer_emit(self, advices: list, header: str = "", speak_limit: int = 1):
         """
@@ -1747,13 +1768,17 @@ class DashboardMainWindow(QMainWindow):
         if header:
             self.engineer_panel.add_separator(header)
 
-        if not self.engineer_panel.voice_on or speak_limit <= 0:
+        self._engineer_speak(advices, speak_limit)
+
+    def _engineer_speak(self, advices: list, limit: int):
+        """Manda para a voz os `limit` recados que mais importam."""
+        if not self.engineer_panel.voice_on or limit <= 0:
             return
         now = self._engineer_clock
         # O intervalo mínimo vale entre BLOCOS: as frases de um mesmo bloco vão
-        # para a fila e são ditas em sequência
+        # para a fila e são ditas em sequência. Bandeira preta não espera.
         if not self.engineer.should_speak(now):
-            return
+            advices = [a for a in advices if a.severity == CRITICAL]
         # A mesa de som decide o volume de cada assunto — e se ele deve ser
         # falado. Canal no zero devolve None: a voz cala, o painel de texto
         # acima continua mostrando o recado. Isso vem ANTES da escolha: um
@@ -1761,8 +1786,8 @@ class DashboardMainWindow(QMainWindow):
         volumes = {id(a): self.voice_mix.volume_for(a.key, master=self.voice.volume)
                    for a in advices}
         audiveis = [a for a in advices if volumes[id(a)] is not None]
-        falou = False
-        for advice in self.engineer.pick_for_voice(audiveis, limit=speak_limit):
+        duracao = 0.0
+        for advice in self.engineer.pick_for_voice(audiveis, limit=limit):
             # `spoken`, não `text`: decimal com vírgula para a fala sair natural.
             # A severidade vira prioridade na fila de voz: um recado crítico
             # corta o balanço da volta em vez de esperar a vez.
@@ -1770,71 +1795,100 @@ class DashboardMainWindow(QMainWindow):
                            priority=_VOICE_PRIORITY.get(advice.severity,
                                                         PRIORITY_NORMAL),
                            ttl=advice.ttl_s, volume=volumes[id(advice)])
-            falou = True
+            duracao += speech_s(advice.spoken)
         # O tempo de espera entre falas só corre quando algo foi REALMENTE
         # dito: um bloco inteiro silenciado pela mesa não pode calar o
-        # engenheiro pelos próximos segundos.
-        if falou:
-            self.engineer.mark_spoken(now)
+        # engenheiro pelos próximos segundos. E corre até a voz terminar: uma
+        # dica de curva que entrasse na fila sairia em cima da freada.
+        if duracao:
+            livre = now + max(duracao, MIN_SPEAK_GAP_S)
+            self.engineer.mark_spoken(livre - MIN_SPEAK_GAP_S)
+            self.coach.hold_until(livre)
 
-    def _reference_lap_time_str(self) -> str:
-        return self.reference_ghost().get("metadata", {}).get("lap_time_str", "") or ""
-
-    def _engineer_lap_report(self, state, forced: bool = False):
+    def _lap_report(self, state, telemetry: dict, metadata: dict,
+                    targets: list, ref_ghost: dict, cuts: list = None):
         """
-        Balanço da volta: onde perdeu tempo, por quê e o que tentar.
+        O balanço de uma volta: `(versões do resumo falado, recados do painel)`.
 
-        `forced=True` vem do botão ANALISAR e ignora o modo selecionado.
+        `targets` é cada curva contra o alvo dela (LiveCoach.against_targets).
+        A volta de referência entra inteira: é dela que saem as comparações de
+        setor, traçado e curva de gás cheio.
         """
+        lap_time_str = metadata.get("lap_time_str") or ""
+        ref_meta = ref_ghost.get("metadata", {})
+        ref_telemetry = ref_ghost.get("telemetry", {})
+        lap_ms = self._parse_time_ms(lap_time_str)
+        ref_ms = self._parse_time_ms(ref_meta.get("lap_time_str") or "")
+        # Contra uma volta que cortou caminho, a diferença de tempo não diz nada
+        lap_delta = ((lap_ms - ref_ms) / 1000.0
+                     if lap_ms > 0 and ref_ms > 0
+                     and not ref_meta.get("provisional") else None)
+        versions = self.engineer.lap_debrief(
+            targets, lap_time_str, lap_delta,
+            valid=metadata.get("valid", True), cuts=cuts,
+            corners=self._corners, track_length=self._corner_track_length,
+            lap_telemetry=telemetry, ref_telemetry=ref_telemetry)
+        advices = self.engineer.analyze_lap(
+            targets, lap_telemetry=telemetry, state=state,
+            ref_telemetry=ref_telemetry,
+            sector_times_ms=metadata.get("sector_times_ms"),
+            ref_sector_times_ms=ref_meta.get("sector_times_ms"))
+        return versions, versions[:1] + advices
+
+    def _engineer_lap_report(self, state):
+        """Botão ANALISAR: o balanço da volta exibida, em qualquer modo."""
         if state is None:
             return
-        if not forced and self.engineer_panel.mode != EngineerPanel.MODE_LAP:
-            return
-
         telemetry, lap_time_str, metadata = self._corner_analysis_lap()
         if not telemetry:
             return
-
-        lap_ms = self._parse_time_ms(lap_time_str)
-        ref_ms = self._parse_time_ms(self._reference_lap_time_str())
-        lap_delta = ((lap_ms - ref_ms) / 1000.0
-                     if lap_ms > 0 and ref_ms > 0 else None)
-
-        # A volta de referência entra inteira: é dela que saem as comparações de
-        # marcha no ápice, velocidade de saída e traçado.
-        ref_ghost = self.reference_ghost()
-
-        advices = self.engineer.analyze_lap(
-            self._corner_comparisons, lap_telemetry=telemetry, state=state,
-            lap_time_str=lap_time_str, lap_delta_s=lap_delta,
-            ref_telemetry=ref_ghost.get("telemetry", {}),
-            sector_times_ms=metadata.get("sector_times_ms"),
-            ref_sector_times_ms=ref_ghost.get("metadata", {}).get("sector_times_ms"))
-
-        # O resumo do coach fecha o balanço: quanto tempo ainda há na mesa e
-        # em que curvas ele está. Vem por último de propósito — é o recado que
-        # o piloto leva para a volta seguinte.
+        _, advices = self._lap_report(
+            state, telemetry, metadata,
+            self.coach.against_targets(self._corner_comparisons),
+            self.reference_ghost())
+        # Quanto tempo ainda há na mesa, somando as curvas
         resumo = self.coach.lap_summary()
         if resumo is not None:
-            advices = list(advices) + [resumo]
+            advices.append(resumo)
+        self._engineer_emit(
+            advices, header=f"Volta {lap_time_str}" if lap_time_str else "Volta",
+            speak_limit=2)
 
-        if not advices:
+    #: Por quanto tempo o resumo da volta espera uma reta em que caiba (s)
+    REPORT_WAIT_S = 45.0
+
+    def _speak_pending_report(self, state):
+        """
+        Fala o resumo da volta quando houver reta para ele.
+
+        A linha de chegada costuma ficar a poucos segundos da primeira freada:
+        dito na hora, o resumo terminava em cima dela. Sai a versão mais
+        completa que couber; se nenhuma couber agora, espera a próxima reta.
+        """
+        if self._pending_report is None:
             return
-        header = f"Volta {lap_time_str}" if lap_time_str else "Volta"
-        # No fim de volta o piloto está na reta: dá para ouvir dois recados
-        self._engineer_emit(advices, header=header, speak_limit=2)
+        versions, others, deadline = self._pending_report
+        if self._engineer_clock > deadline or not self.engineer_panel.voice_on:
+            self._pending_report = None
+            return
+        if (self.coach.is_loaded(state)
+                or not self.engineer.should_speak(self._engineer_clock)):
+            return
+        room = self.coach.room_s(state)
+        fits = next((a for a in versions if speech_s(a.spoken) <= room), None)
+        if fits is None:
+            return
+        self._pending_report = None
+        self._engineer_speak([fits] + others, 2)
 
     def _engineer_on_lap_completed(self, state):
         """Chamado uma vez por volta concluída."""
-        # O coach aprende com a MESMA comparação que alimenta a tabela de
-        # curvas — mas nunca com uma volta de box ou com corte de pista.
-        entry = (self.session_manager.completed_laps[-1]
-                 if self.session_manager.completed_laps else {})
+        sm = self.session_manager
+        entry = sm.completed_laps[-1] if sm.completed_laps else {}
+        # O alvo de cada curva é o de ANTES desta volta. Se o coach ainda não
+        # conhecia nenhum, o histórico que ele vai ler agora é esta mesma volta.
+        had_targets = self.coach.has_reference()
         self._seed_coach_from_history()
-        self.coach.on_lap_completed(self._corner_comparisons,
-                                    pit_lap=bool(entry.get("pit_lap")),
-                                    valid=bool(entry.get("valid", True)))
-        self._persist_corner_bests()
 
         if entry.get("pit_lap"):
             # Balanço de uma volta de saída/retorno não diz nada: ela é vinte
@@ -1843,13 +1897,45 @@ class DashboardMainWindow(QMainWindow):
             self.engineer.register_fuel(getattr(state, "fuel", 0.0), pit_lap=True)
             return
 
-        self._engineer_lap_report(state)
+        metadata = entry.get("metadata", {})
+        telemetry = sm.telemetry_for(entry)
+        ref_ghost = self._lap_reference
+        # A curva que a volta provisória cortou não pode virar alvo de ninguém
+        ref_telemetry = ({} if ref_ghost.get("metadata", {}).get("provisional")
+                         else ref_ghost.get("telemetry", {}))
+        cuts = entry.get("cuts") or []
+        comparisons = (ca.compare_laps(telemetry, ref_telemetry, self._corners,
+                                       self._corner_track_length)
+                       if telemetry and self._corners else [])
+        targets = (self.coach.against_targets(comparisons, cuts)
+                   if had_targets or ref_telemetry.get("times") else [])
+
+        # Volta gravada pela metade (app aberto no meio dela) ensina as curvas
+        # que tem, mas não rende balanço: o tempo dela não é o de uma volta.
+        if (telemetry and metadata.get("full_lap") is not False
+                and self.engineer_panel.mode != EngineerPanel.MODE_MANUAL):
+            versions, advices = self._lap_report(state, telemetry, metadata,
+                                                 targets, ref_ghost, cuts)
+            self._engineer_emit(advices, speak_limit=0,
+                                header=f"Volta {metadata.get('lap_time_str') or ''}")
+            if mode_for_session(state) == MODE_RACE:
+                versions = versions[-1:]     # em corrida, uma curva só
+            self._pending_report = (
+                versions,
+                [a for a in advices if a.severity != INFO and a.corner is None
+                 and a.key != LAP_DEBRIEF],
+                self._engineer_clock + self.REPORT_WAIT_S)
+            self._speak_pending_report(state)
+
+        self.coach.on_lap_completed(comparisons, valid=entry.get("valid", True),
+                                    cuts=cuts)
+        self._persist_corner_bests()
 
         # Ritmo e consumo só existem na comparação entre voltas: é aqui que a
         # volta que fechou entra na conta.
-        _, lap_time_str, _ = self._corner_analysis_lap()
         entre_voltas = [
-            self.engineer.register_lap_time(self._parse_time_ms(lap_time_str)),
+            self.engineer.register_lap_time(
+                self._parse_time_ms(metadata.get("lap_time_str") or "")),
             self.engineer.register_fuel(getattr(state, "fuel", 0.0)),
         ]
         avisos = [a for a in entre_voltas if a is not None]
@@ -1872,12 +1958,13 @@ class DashboardMainWindow(QMainWindow):
 
     def _engineer_live_tick(self, state):
         """
-        Avisos com o carro na pista, quando o modo é 'Ao vivo'.
+        Avisos com o carro na pista, quando o modo é 'Curva a curva'.
 
         Duas fontes: o engenheiro (bandeira, pneu, delta, combustível) e o
         coach de curva (dica antes da curva, veredito na saída). O coach entra
         depois porque o que ele diz é conselho — bandeira preta vem primeiro.
         """
+        self._speak_pending_report(state)
         if self.engineer_panel.mode != EngineerPanel.MODE_LIVE:
             return
         advices = self.engineer.analyze_live(state, self._engineer_clock)
@@ -1894,7 +1981,10 @@ class DashboardMainWindow(QMainWindow):
 
         self.coach.set_track(self._corners, self._corner_track_length
                              or getattr(state, "track_length", 0.0))
-        self.coach.set_reference(self.reference_ghost().get("telemetry", {}))
+        ref_ghost = self.reference_ghost()
+        self.coach.set_reference(
+            {} if ref_ghost.get("metadata", {}).get("provisional")
+            else ref_ghost.get("telemetry", {}))
         advices += self.coach.update(state, self.session_manager.current_lap_data,
                                      self._engineer_clock)
         if advices:
@@ -1990,7 +2080,10 @@ class DashboardMainWindow(QMainWindow):
                 ghost.get("metadata", {}).get("lap_time_str", "") or "")
             candidatos.append((ms if ms > 0 else 9999999, ghost))
         if not candidatos:
-            return sm._empty_ghost()
+            # Nenhuma volta limpa ainda. A volta com corte de pista não é
+            # recorde de nada, mas dá delta e mostra onde se freou — bem melhor
+            # do que nada até a primeira limpa, que toma o lugar dela.
+            return sm.provisional_lap_ghost
         return min(candidatos, key=lambda item: item[0])[1]
 
     def reference_shows_ghost(self) -> bool:
@@ -2064,6 +2157,7 @@ class DashboardMainWindow(QMainWindow):
         # 1. PROCESS STATE FIRST! This calculates Live Delta and Sectors,
         #    using whichever reference lap is currently selected in the sidebar.
         reference_ghost = self.reference_ghost()
+        self._lap_reference = reference_ghost
         self.session_manager.process_state(state, reference_ghost=reference_ghost)
         self._update_sector_lines()
         self._update_overlay(state)
@@ -2352,6 +2446,7 @@ class DashboardMainWindow(QMainWindow):
         self._last_exported_best = None
 
         self.engineer.reset()
+        self._pending_report = None
         # O coach recomeça a observar o piloto de hoje, mas NÃO esquece as
         # melhores passagens: elas são do conjunto pista/carro e valem para o
         # fim de semana inteiro. É a diferença entre chegar no Treino 2
@@ -2461,16 +2556,25 @@ class DashboardMainWindow(QMainWindow):
                 total_str = lap_data.get("total_time") or "--:--.---"
                 set_cell(row_idx, 4, total_str)
 
+                # Volta que não serve de referência: apagada, e o porquê ao
+                # passar o mouse. Sem isto, "a volta não contou" não tinha
+                # explicação nenhuma na tela.
+                motivo = lap_data.get("why_not")
+                num_item = self.lap_history_table.item(row_idx, 0)
+                if motivo and num_item is not None:
+                    num_item.setForeground(QColor(T.TXT_DIM))
+                    num_item.setToolTip(f"Não serve de referência: {motivo}")
+
                 # Volta suja (corte de pista ou penalidade): fica marcada e
                 # NÃO concorre a melhor volta. Ela continua na tabela de
                 # propósito — o tempo aconteceu, você só não pode usá-lo.
                 if not lap_data.get("valid", True):
-                    num_item = self.lap_history_table.item(row_idx, 0)
-                    if num_item is not None and "⚠" not in num_item.text():
+                    if num_item is not None:
                         num_item.setText(f"{lap_num} ⚠")
                         num_item.setForeground(QColor("#c98a00"))
-                        num_item.setToolTip(
-                            "Volta suja: cortou a pista ou tomou penalidade")
+                        if not motivo:
+                            num_item.setToolTip(
+                                "Volta suja: cortou a pista ou tomou penalidade")
                     continue
 
                 lap_ms = self._parse_time_ms(total_str)

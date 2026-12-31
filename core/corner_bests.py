@@ -41,7 +41,9 @@ from core.lap_library import (LapLibrary, LapRecord, is_imported_id,
                               read_json_file, write_bytes_atomic)
 
 #: Versão do formato. Arquivo de outra versão é descartado e refeito.
-SCHEMA_VERSION = 1
+#: 2 -> o tempo da curva conta desde a freada (os da versão 1 são menores e
+#:      ninguém os bateria nunca mais), e as medidas de pedal vão junto
+SCHEMA_VERSION = 2
 
 FILENAME = "corner_bests.json"
 
@@ -49,6 +51,11 @@ FILENAME = "corner_bests.json"
 #: a melhor passagem numa curva quase sempre está numa das melhores voltas, e
 #: varrer o catálogo inteiro custaria segundos ao entrar na pista.
 BOOTSTRAP_LAPS = 6
+
+
+#: Medidas que passam direto de `CornerMetrics` para cá e de volta.
+_PEDAL_FIELDS = ("brake_peak", "brake_release_s", "coast_s", "throttle_lift",
+                 "exit_speed", "apex_gear")
 
 
 @dataclasses.dataclass
@@ -61,6 +68,12 @@ class CornerBest:
     v_min: Optional[float] = None
     v_min_m: Optional[float] = None
     throttle_point_m: Optional[float] = None
+    brake_peak: Optional[float] = None
+    brake_release_s: Optional[float] = None
+    coast_s: Optional[float] = None
+    throttle_lift: Optional[float] = None
+    exit_speed: Optional[float] = None
+    apex_gear: Optional[int] = None
     #: De que volta do catálogo veio (para o piloto poder ir olhar)
     lap_id: str = ""
     lap_time_str: str = ""
@@ -81,6 +94,8 @@ class CornerBest:
         m.v_min = self.v_min
         m.v_min_m = self.v_min_m
         m.throttle_point_m = self.throttle_point_m
+        for campo in _PEDAL_FIELDS:
+            setattr(m, campo, getattr(self, campo))
         return m
 
     @classmethod
@@ -99,6 +114,7 @@ class CornerBest:
             v_min=_round_or_none(metrics.v_min, 2),
             v_min_m=_round_or_none(metrics.v_min_m, 1),
             throttle_point_m=_round_or_none(metrics.throttle_point_m, 1),
+            **{campo: getattr(metrics, campo) for campo in _PEDAL_FIELDS},
             lap_id=lap_id, lap_time_str=lap_time_str,
             timestamp=timestamp or datetime.now().isoformat(timespec="seconds"),
         )

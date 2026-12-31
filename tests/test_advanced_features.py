@@ -266,10 +266,12 @@ class TestModule3CornerBestsSummary(unittest.TestCase):
             self.track, self.car, telemetry=corner_telemetry({1: 8.0, 2: 9.0}),
             lap_time_str="1:40.000", sector_times_ms=[33000, 33000, 34000],
             lap_number=1, full_lap=True)
-        # Melhores passagens: 0,6 s + 0,5 s melhores que as do PB
+        # Melhores passagens: 0,6 s + 0,5 s melhores que as do PB. O tempo da
+        # curva inclui a reta em que se freia para ela.
+        reta = ca.SECTION_APPROACH_M / 70.0
         self.bests = {
-            1: CornerBest(index=1, name="S do Senna", section_s=7.4),
-            2: CornerBest(index=2, name="Ferradura", section_s=8.5),
+            1: CornerBest(index=1, name="S do Senna", section_s=7.4 + reta),
+            2: CornerBest(index=2, name="Ferradura", section_s=8.5 + reta),
         }
 
     def tearDown(self):

@@ -50,7 +50,7 @@ TIMEOUT_S = 120
 
 #: Os que mais demoram largam primeiro. Na ordem alfabética o fim de semana
 #: inteiro começava por último e a suíte ficava esperando só por ele.
-LENTOS = ("test_race_weekend.py", "test_ui_smoke.py")
+LENTOS = ("test_lap_reference.py", "test_race_weekend.py", "test_ui_smoke.py")
 
 #: Pastas com dados do piloto: a suíte não pode tocar em nada aqui. Em
 #: `track_maps/` um mapa de teste apareceria como se fosse de uma pista real.

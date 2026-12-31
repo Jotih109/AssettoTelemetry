@@ -411,7 +411,10 @@ class TestMelhoresCurvas(unittest.TestCase):
                   self.curvas[1]]
         self.store.save(PISTA, CARRO, map_signature(outras, "manual"),
                         {1: CornerBest(index=1, section_s=8.0)}, [])
-        self.assertAlmostEqual(self._resumo(outras).corner_gains[1], 10.0, delta=0.1)
+        # 20% de uma volta de 90 s são 18 s, mais a reta em que se freia
+        reta = ca.SECTION_APPROACH_M / (COMPRIMENTO / 90.0)
+        self.assertAlmostEqual(self._resumo(outras).corner_gains[1],
+                               18.0 + reta - 8.0, delta=0.1)
 
 
 class TestDashboard(unittest.TestCase):

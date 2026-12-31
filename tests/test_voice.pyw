@@ -96,12 +96,13 @@ def _state(**kw) -> TelemetryState:
 
 
 def _comparison(index, nome, delta_t=None, d_vmin=None, d_brake=None,
-                d_throttle=None, v_min=95.0, start=0.1, end=0.2, v_min_m=750.0):
+                d_throttle=None, v_min=95.0, start=0.1, end=0.2, v_min_m=750.0,
+                gears=(None, None), exits=(None, None)):
     """Uma curva comparada com a referência, com os deltas pedidos."""
     c = ca.Corner(index=index, name=nome, start=start, end=end)
     lap = ca.CornerMetrics(corner=c, v_min=v_min, v_min_m=v_min_m,
                            braking_point_m=500.0, throttle_point_m=700.0,
-                           entry_time=10.0,
+                           entry_time=10.0, apex_gear=gears[0], exit_speed=exits[0],
                            exit_time=13.0 + (delta_t or 0.0))
     ref = ca.CornerMetrics(
         corner=c,
@@ -109,6 +110,7 @@ def _comparison(index, nome, delta_t=None, d_vmin=None, d_brake=None,
         v_min_m=v_min_m,
         braking_point_m=(500.0 - d_brake) if d_brake is not None else None,
         throttle_point_m=(700.0 - d_throttle) if d_throttle is not None else None,
+        apex_gear=gears[1], exit_speed=exits[1],
         entry_time=10.0, exit_time=13.0)
     return ca.CornerComparison(corner=c, lap=lap, ref=ref)
 
@@ -201,7 +203,8 @@ def _volta_com_troca_cedo():
     return _volta(rpm=[4000.0] * SAMPLES, gear=marchas)
 
 
-#: Situações de fim de volta: (rótulo, kwargs de `analyze_lap`).
+#: Situações de fim de volta: (rótulo, kwargs de `analyze_lap`; com
+#: `lap_time_str`, o resumo falado de `lap_debrief` vem junto).
 LAP_SCENARIOS = [
     ("Boa volta", dict(comparisons=[_comparison(1, "S do Senna", delta_t=-0.20)],
                        lap_time_str="1:29.215", lap_delta_s=-0.45)),
@@ -221,13 +224,10 @@ LAP_SCENARIOS = [
     ("Demorou a acelerar", dict(comparisons=[
         _comparison(4, "Laranjinha", delta_t=0.28, d_throttle=12.0)])),
     ("Marcha errada no ápice", dict(
-        comparisons=[_comparison(3, "Ferradura", delta_t=0.30)],
-        lap_telemetry=_volta(gear=[3] * SAMPLES),
-        ref_telemetry=_volta(gear=[4] * SAMPLES), state=_state())),
+        comparisons=[_comparison(3, "Ferradura", delta_t=0.30, gears=(2, 3))])),
     ("Saída de curva lenta", dict(
-        comparisons=[_comparison(2, "Junção", delta_t=0.25)],
-        lap_telemetry=_volta(speed=[120.0] * SAMPLES),
-        ref_telemetry=_volta(speed=[132.0] * SAMPLES), state=_state())),
+        comparisons=[_comparison(2, "Junção", delta_t=0.25,
+                                 exits=(120.0, 132.0))])),
     ("Curva de gás cheio virou freada", dict(
         comparisons=[_comparison(5, "Curva do Sol", delta_t=0.35,
                                  start=0.1, end=0.25)],
@@ -479,7 +479,10 @@ class VoiceTestWindow(QMainWindow):
 
     def _run_lap(self, kwargs: dict, rotulo: str):
         eng = RaceEngineer()
-        advices = eng.analyze_lap(**kwargs)
+        kwargs = dict(kwargs)
+        tempo, delta = kwargs.pop("lap_time_str", ""), kwargs.pop("lap_delta_s", None)
+        advices = (eng.lap_debrief(kwargs["comparisons"], tempo, delta)[:1]
+                   + eng.analyze_lap(**kwargs))
         self._emit(advices, rotulo)
 
     def _emit(self, advices: list, rotulo: str):

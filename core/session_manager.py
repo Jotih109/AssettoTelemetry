@@ -77,6 +77,15 @@ def parse_lap_time_ms(t_str: str) -> int:
 #: 45 quadros ≈ 0,75 s a 60 Hz.
 LAP_TIME_WAIT_FRAMES = 45
 
+#: Os sinais de "cruzou a linha" (cronômetro zerou, contador subiu, tempo
+#: oficial saiu) não chegam todos no mesmo quadro nem sempre na mesma ordem.
+#: Dentro desta janela eles são o MESMO cruzamento, e não uma volta nova.
+SAME_CROSSING_FRAMES = LAP_TIME_WAIT_FRAMES
+
+#: Maior salto de posição entre dois quadros que ainda é o carro andando (m).
+#: Acima disto é teleporte para o box: não emenda a volta.
+MAX_SEAM_STEP_M = 200.0
+
 #: Uma volta só entra no histórico e só pode virar referência se tiver pelo
 #: menos isto de telemetria. Sem esse piso, o punhado de quadros gravado num
 #: teleporte/saída de box virava "melhor volta" e detonava o delta.
@@ -277,6 +286,9 @@ def covers_full_lap(lap_data: dict, track_length: float = 0.0) -> bool:
     distances = lap_data.get("distance") or []
     if len(distances) < MIN_LAP_POINTS:
         return False
+    # A distância é contada a partir do zero da pista, que não é exatamente a
+    # linha de chegada: uma volta inteira vai, por exemplo, de -20 m a 4.289 m
+    # (ver `SessionManager._lap_distance`).
     first, last = distances[0], distances[-1]
     if track_length and track_length > 0:
         return first <= track_length * 0.05 and last >= track_length * 0.95
@@ -338,6 +350,10 @@ class SessionManager:
         #: quadro anterior — comparar por `id()` dos dicionários não serve,
         #: porque o CPython reaproveita o id de um objeto já coletado.
         self.ghosts_revision = 0
+        #: Melhor volta inteira desta sessão que NÃO serve de referência por ter
+        #: cortado a pista. Só é usada enquanto não houver nenhuma limpa: com
+        #: ela o delta e o engenheiro já funcionam, em vez de esperar calados.
+        self.provisional_lap_ghost = self._empty_ghost()
         #: (pista, carro) da volta ideal que está em memória, e se ela tem
         #: mudança ainda não gravada em disco
         self._ideal_key = ("", "")
@@ -350,6 +366,11 @@ class SessionManager:
         self._pending_lap = None
         self._last_lap_number = 0
         self._seen_first_frame = False
+        #: Quadros desde o último cruzamento da linha
+        self._frames_since_line = SAME_CROSSING_FRAMES
+        #: Posição crua do último quadro, e quantas voltas de pista somar a ela
+        self._last_track_m = None
+        self._lap_turns = 0
         self._lap_start_time_ms = 0
         self._current_sector_0_ms = 0
         self._current_sector_1_ms = 0
@@ -360,6 +381,8 @@ class SessionManager:
         # apareceu penalidade. Zerados a cada cruzamento de linha.
         self._lap_tyres_out_max = 0
         self._lap_had_penalty = False
+        #: Onde (m) a volta em andamento saiu da pista
+        self._lap_cuts = []
         #: A volta em andamento passou pelo pit lane (saída ou retorno)
         self._lap_touched_pits = False
         # Snapshot of the LAST COMPLETED lap — never wiped by reset
@@ -445,6 +468,27 @@ class SessionManager:
         time_ms = parse_lap_time_ms(state.current_time)
         time_sec = time_ms / 1000.0
 
+        # --- Cruzou a linha? ---
+        # Antes de tudo: a distância e o delta deste quadro dependem de saber a
+        # que volta ele pertence.
+        _NO_TIME = {"", "--:--.---"}
+        new_lap_time = (state.last_time not in _NO_TIME
+                        and state.last_time != self._last_time)
+        lap_times = self.current_lap_data["times"]
+        timer_restarted = bool(lap_times) and time_sec < lap_times[-1] - 1.0
+        lap_number_advanced = (state.lap_number > 0 and self._last_lap_number > 0
+                               and state.lap_number != self._last_lap_number)
+        same_crossing = self._frames_since_line < SAME_CROSSING_FRAMES
+        self._frames_since_line += 1
+        crossed_line = ((timer_restarted or lap_number_advanced or new_lap_time)
+                        and not same_crossing and self._pending_lap is None)
+        if same_crossing and timer_restarted:
+            # Outro sinal tinha chegado antes do cronômetro zerar: estes poucos
+            # quadros ainda são do fim da volta que fechou.
+            self._return_samples_to_closed_lap()
+        state.distance_traveled = self._lap_distance(
+            state, time_sec, new_lap=crossed_line or timer_restarted)
+
         # --- Validade da volta em andamento ---
         # No box e no pit lane o jogo reporta as quatro rodas fora, o que
         # invalidaria toda volta de saída de box por um motivo errado. Fora
@@ -452,8 +496,13 @@ class SessionManager:
         if state.in_pit or state.in_pit_lane:
             self._lap_touched_pits = True
         else:
-            self._lap_tyres_out_max = max(
-                self._lap_tyres_out_max, int(getattr(state, "tyres_out", 0) or 0))
+            tyres_out = int(getattr(state, "tyres_out", 0) or 0)
+            self._lap_tyres_out_max = max(self._lap_tyres_out_max, tyres_out)
+            # Quadros seguidos fora da pista são um corte só
+            if tyres_out >= INVALIDATING_TYRES_OUT and (
+                    not self._lap_cuts
+                    or abs(state.distance_traveled - self._lap_cuts[-1]) > 50.0):
+                self._lap_cuts.append(round(state.distance_traveled, 1))
         if getattr(state, "penalty_time", 0.0) > 0.0:
             self._lap_had_penalty = True
 
@@ -472,9 +521,11 @@ class SessionManager:
             bool(best_distances)
             and best_distances[0] <= state.distance_traveled <= best_distances[-1]
         )
+        # Posição zero é o jogo que ainda não a publicou; negativa é o trecho
+        # entre a linha de chegada e o zero da pista, e vale.
 
         if (best_times and best_distances and len(best_times) == len(best_distances)
-                and state.distance_traveled > 0 and time_sec > 0 and ref_covers_here):
+                and state.distance_traveled != 0 and time_sec > 0 and ref_covers_here):
             idx = bisect.bisect_left(best_distances, state.distance_traveled)
 
             if idx == 0:
@@ -545,20 +596,7 @@ class SessionManager:
         # Por isso o fechamento é em duas etapas: no primeiro sinal a volta é
         # separada e a nova começa limpa; a finalização (S3, tempo, gravação)
         # espera o tempo oficial chegar.
-        _NO_TIME = {"", "--:--.---"}
-        new_lap_time = (state.last_time not in _NO_TIME
-                        and state.last_time != self._last_time)
-
-        lap_restarted = False
-        if len(self.current_lap_data["times"]) > 0:
-            if time_sec < self.current_lap_data["times"][-1] - 1.0:
-                lap_restarted = True
-
-        lap_number_advanced = (state.lap_number > 0 and self._last_lap_number > 0
-                               and state.lap_number != self._last_lap_number)
-
-        crossed_line = lap_restarted or lap_number_advanced or new_lap_time
-        if crossed_line and self._pending_lap is None:
+        if crossed_line:
             self._begin_lap_close(state)
 
         if self._pending_lap is not None:
@@ -618,6 +656,58 @@ class SessionManager:
             lap[k_wear].append(state.tyre_wear[i])
             lap[k_temp].append(state.tyre_temp[i])
             lap[k_press].append(state.tyre_pressure[i])
+
+    def _lap_distance(self, state: TelemetryState, time_sec: float,
+                      new_lap: bool) -> float:
+        """
+        Metros percorridos NESTA volta, sem salto no meio dela.
+
+        O jogo tem duas marcas independentes: a linha de chegada, que zera o
+        cronômetro, e o ponto zero da pista (o começo da linha da IA), que zera
+        a posição. Elas ficam a alguns metros uma da outra. Usada crua, a
+        posição pulava de 4.309 para 0 dentro da volta: a gravação não ia "de
+        linha a linha", e nenhuma volta virava referência — nem na centésima.
+
+        Aqui a volta anda sempre para a frente. Conforme a pista, ela vai de
+        -20 m a 4.289 m ou de 20 m a 4.329 m, e o mesmo metro é sempre o mesmo
+        lugar.
+        """
+        raw = float(state.distance_traveled or 0.0)
+        length = float(getattr(state, "track_length", 0.0) or 0.0)
+        if length <= 0:
+            return raw
+        if new_lap or self._last_track_m is None:
+            # Do fim da pista, com o cronômetro no começo: falta passar o zero.
+            # Com o cronômetro adiantado é o app que abriu no meio da volta.
+            at_start = new_lap or time_sec < 2.0
+            self._lap_turns = -1 if at_start and length / 2.0 < raw <= length else 0
+        else:
+            step = raw - self._last_track_m
+            if abs(step) > length / 2.0 and length - abs(step) <= MAX_SEAM_STEP_M:
+                self._lap_turns += 1 if step < 0 else -1
+        self._last_track_m = raw
+        return raw + self._lap_turns * length
+
+    def _return_samples_to_closed_lap(self) -> None:
+        """Devolve à volta que fechou o que foi gravado antes do cronômetro zerar."""
+        if self._pending_lap is not None:
+            for canal, valores in self._pending_lap["data"].items():
+                valores.extend(self.current_lap_data[canal])
+        self.current_lap_data = {canal: [] for canal in LAP_CHANNELS}
+
+    def reference_hint(self) -> str:
+        """
+        O que falta para existir uma referência, em poucas palavras.
+
+        Aparece no overlay no lugar do tempo: "sem referência" sozinho deixava o
+        piloto dando volta sem saber se aquilo ia funcionar. Curto de propósito:
+        mais que umas vinte letras passam por cima do delta.
+        """
+        times = self.current_lap_data["times"]
+        # Volta que saiu do box, ou que o app pegou no meio
+        if self._lap_touched_pits or (times and times[0] > 2.0):
+            return "próxima volta conta"
+        return "feche esta volta"
 
     def _detect_new_session(self, state: TelemetryState) -> bool:
         """
@@ -685,17 +775,21 @@ class SessionManager:
         self.historic_laps = []
         self.completed_laps = []
         self.session_best_lap_ghost = self._empty_ghost()
+        self.provisional_lap_ghost = self._empty_ghost()
         self.ghosts_revision += 1
 
         # Estado de fechamento de volta: uma volta pela metade não atravessa
         # a fronteira entre duas sessões.
         self._pending_lap = None
         self.reset_current_lap()
+        self._frames_since_line = SAME_CROSSING_FRAMES
+        self._last_track_m = None
         self._current_sector_0_ms = 0
         self._current_sector_1_ms = 0
         self._last_sector_index = 0
         self._lap_tyres_out_max = 0
         self._lap_had_penalty = False
+        self._lap_cuts = []
         self._lap_touched_pits = False
         self._fuel_at_lap_start = -1.0
         self._fuel_consumption_history = []
@@ -740,8 +834,10 @@ class SessionManager:
             "tyres_out_max": self._lap_tyres_out_max,
             "had_penalty": self._lap_had_penalty,
             "touched_pits": self._lap_touched_pits,
+            "cuts": self._lap_cuts,
         }
 
+        self._frames_since_line = 0
         self.reset_current_lap()
         self._last_sector_index = state.sector_index
         self._current_sector_0_ms = 0
@@ -749,6 +845,7 @@ class SessionManager:
         self._fuel_at_lap_start = state.fuel
         self._lap_tyres_out_max = 0
         self._lap_had_penalty = False
+        self._lap_cuts = []
         # A volta nova já começa "no box" se o carro ainda está no pit lane:
         # é o caso da volta de saída, que não pode virar referência.
         self._lap_touched_pits = bool(state.in_pit or state.in_pit_lane)
@@ -800,7 +897,8 @@ class SessionManager:
 
         self.save_lap(state, lap_time_str=lap_time_str, lap_data=lap_data,
                       sector_times=sector_times, lap_number=pending["lap_number"],
-                      valid=valid, pit_lap=pending.get("touched_pits", False))
+                      valid=valid, pit_lap=pending.get("touched_pits", False),
+                      cuts=pending.get("cuts"))
 
         if lap_time_str not in ("", "--:--.---"):
             self._last_time = lap_time_str
@@ -900,7 +998,7 @@ class SessionManager:
     def save_lap(self, state: TelemetryState, manual=False, lap_time_str: str = None,
                  lap_data: dict = None, sector_times: list = None,
                  lap_number: int = None, valid: bool = True,
-                 pit_lap: bool = False):
+                 pit_lap: bool = False, cuts: list = None):
         """
         Grava uma volta no catálogo e atualiza histórico e ghosts.
 
@@ -913,7 +1011,8 @@ class SessionManager:
         `valid` é a volta limpa (sem corte de pista nem penalidade) e `pit_lap`
         diz se ela passou pelo pit lane. Volta inválida ou de box é gravada e
         listada normalmente — ela só não pode virar Personal Best, referência,
-        nem material de análise para o coach.
+        nem material de análise para o coach. `cuts` são os metros em que ela
+        saiu da pista: só as curvas desses trechos deixam de ensinar.
         """
         if lap_data is None:
             lap_data = self.current_lap_data
@@ -985,6 +1084,7 @@ class SessionManager:
             "lap_time_str": lap_time_str,
             "valid": valid,
             "pit_lap": pit_lap,
+            "cuts": list(cuts or []),
             "record": record,
             "metadata": {
                 "track": track, "car": car,
@@ -1034,8 +1134,39 @@ class SessionManager:
                 self.best_lap_ghost = {"metadata": dict(meta),
                                        "telemetry": telemetry}
                 self.ghosts_revision += 1
+        elif full_lap and not pit_lap and 30000 < current_lap_ms < 9999999:
+            antes = parse_lap_time_ms(
+                self.provisional_lap_ghost["metadata"].get("lap_time_str", ""))
+            if antes <= 0 or current_lap_ms < antes:
+                meta = dict(self.completed_laps[-1]["metadata"], provisional=True)
+                self.provisional_lap_ghost = {"metadata": meta,
+                                              "telemetry": lap_data}
+                self.ghosts_revision += 1
 
+        if not is_reference_material and not manual:
+            # Sem isto, "por que essa volta não valeu?" não tinha resposta em
+            # lugar nenhum: ela aparecia na tabela como as outras.
+            motivo = self._why_not_reference(current_lap_ms, full_lap, valid,
+                                             pit_lap, cuts, lap_data)
+            self.historic_laps[-1]["why_not"] = motivo
+            print(f"[SessionManager] Volta {lap_number} ({lap_time_str or 'sem tempo'}) "
+                  f"não serve de referência: {motivo}")
         return record
+
+    @staticmethod
+    def _why_not_reference(lap_ms: int, full_lap: bool, valid: bool,
+                           pit_lap: bool, cuts: list, lap_data: dict) -> str:
+        if pit_lap:
+            return "passou pelo box."
+        if not full_lap:
+            d = lap_data.get("distance") or [0.0]
+            return f"incompleta, gravada de {d[0]:.0f} m a {d[-1]:.0f} m."
+        if not valid:
+            onde = ", ".join(f"{m:.0f} m" for m in (cuts or [])[:5])
+            return ("saiu da pista" + (f" em {onde}" if onde else " ou tomou penalidade")
+                    + ". Vale como provisória até haver uma limpa.")
+        return ("o jogo não informou o tempo." if lap_ms >= 9999999
+                else "menos de 30 segundos.")
 
     # -----------------------------------------------------------------------
     # Catálogo: acesso às voltas gravadas
